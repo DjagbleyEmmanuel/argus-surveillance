@@ -23,6 +23,7 @@ qt_add_executable(argus
   src/resources.qrc
   src/core/camera.cpp
   src/core/v4l2_ctl.cpp
+  src/core/audio.cpp
   src/core/detector.cpp
   src/core/object_detector.cpp
   src/core/face_recognizer.cpp

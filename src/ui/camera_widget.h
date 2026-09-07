@@ -113,6 +113,12 @@ private:
 
     bool settings_open_ = false;
     bool recording_ = false;
+
+    // PulseAudio live-monitor state (loopback module id, -1 when off)
+    int mic_module_id_ = -1;
+    bool audio_available_ = false;
+    bool mic_enabled_ = false;
+    void onMicToggled(bool enabled);
 };
 
 }  // namespace ui

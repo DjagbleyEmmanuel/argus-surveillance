@@ -2,10 +2,14 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
+#include <QStringList>
 
 #include <chrono>
 #include <cstdio>
 #include <thread>
+
+#include "core/audio.h"
 
 namespace core {
 
@@ -26,27 +30,22 @@ Recorder::~Recorder() { stop(); }
 
 void Recorder::writerLoop() {
     while (running_) {
-        // pull one item
-        cv::VideoWriter writer;
         cv::Mat frame;
+        ClipClose clip;
         bool have = false;
         int cmd = -1;
-        std::string close_path;
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (!write_queue_.empty()) {
-                auto& item = write_queue_.front();
-                cmd = item.first;
-                frame = item.second;
+                cmd = 0;
+                frame = write_queue_.front().second;
                 write_queue_.pop_front();
                 have = true;
             } else if (!close_queue_.empty()) {
-                writer = close_queue_.front().second;
-                close_path = close_paths_.front();
-                close_queue_.pop_front();
-                close_paths_.pop_front();
-                have = true;
                 cmd = 1;
+                clip = std::move(close_queue_.front());
+                close_queue_.pop_front();
+                have = true;
             }
         }
 
@@ -59,18 +58,64 @@ void Recorder::writerLoop() {
             if (writer_open_) {
                 try { writer_.write(frame); } catch (...) {}
             }
-        } else if (cmd == 1) {
-            try { writer.release(); } catch (...) {}
+        } else {
+            try { clip.writer.release(); } catch (...) {}
+            muxClip(std::move(clip));
         }
+    }
+}
+
+void Recorder::muxClip(ClipClose clip) {
+    static const bool has_ffmpeg =
+        QFileInfo("/usr/bin/ffmpeg").exists();
+
+    const auto audio_ok = clip.has_audio && has_ffmpeg &&
+        QFileInfo(QString::fromStdString(clip.audio_tmp)).size() > 0;
+
+    if (!audio_ok) {
+        // video-only clip (no mic / no ffmpeg): just rename
+        std::rename(clip.video_tmp.c_str(), clip.final.c_str());
+        std::remove(clip.audio_tmp.c_str());
+        return;
+    }
+
+    QProcess ff;
+    ff.setProgram("ffmpeg");
+    ff.setArguments({
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-i", QString::fromStdString(clip.video_tmp),
+        "-f", QString::fromStdString(clip.audio_fmt),
+        "-ar", QString::number(clip.audio_rate),
+        "-ac", QString::number(clip.audio_ch),
+        "-i", QString::fromStdString(clip.audio_tmp),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-shortest",
+        QString::fromStdString(clip.final),
+    });
+    ff.start();
+    if (ff.waitForFinished(15000) && ff.exitCode() == 0) {
+        std::remove(clip.video_tmp.c_str());
+        std::remove(clip.audio_tmp.c_str());
+    } else {
+        ff.kill();
+        ff.waitForFinished(1000);
+        // keep a valid video-only clip instead of the mux failure
+        qWarning("recorder: ffmpeg mux failed for %s",
+                 clip.final.c_str());
+        std::rename(clip.video_tmp.c_str(), clip.final.c_str());
+        std::remove(clip.audio_tmp.c_str());
     }
 }
 
 void Recorder::startRecording(const cv::Mat& frame, double fps) {
     if (recording_.load()) return;
 
-    std::string timestamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss").toStdString();
-    std::string filename = camera_name_ + "_" + timestamp + ".mp4";
-    std::string filepath = output_dir_ + "/" + filename;
+    std::string timestamp =
+        QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss").toStdString();
+    std::string base = camera_name_ + "_" + timestamp;
+    std::string video_tmp = output_dir_ + "/" + base + "_v.mp4";
+    std::string audio_tmp = output_dir_ + "/" + base + "_a.raw";
+    std::string filepath = output_dir_ + "/" + base + ".mp4";
     int h = frame.rows, w = frame.cols;
 
     // codec fallback selection (avoids Intel iHD / VAAPI decode errors)
@@ -79,17 +124,43 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     for (const char* codec : codecs) {
         cv::VideoWriter trial;
         int fourcc = cv::VideoWriter::fourcc(codec[0], codec[1], codec[2], codec[3]);
-        if (trial.open(filepath, fourcc, fps, cv::Size(w, h))) {
-            writer_ = trial;
+        if (trial.open(video_tmp, fourcc, fps, cv::Size(w, h))) {
+            writer_ = std::move(trial);
             writer_open_ = true;
             break;
         }
     }
-
     if (!writer_open_) {
         writer_ = cv::VideoWriter();
         return;
     }
+
+    // start mic capture for this clip BEFORE frames are written so the audio
+    // begins at (or just before) the start of the video
+    audio_fmt_ = "s16le";
+    audio_rate_ = 48000;
+    audio_ch_ = 2;
+    audio::sourceSpec(&audio_rate_, &audio_ch_, &audio_fmt_);
+    audio_ok_ = false;
+    audio_tmp_path_.clear();
+    if (audio_capture_) audio_capture_.reset();
+    audio_capture_ = std::make_unique<QProcess>();
+    audio_capture_->setProgram("parec");
+    audio_capture_->setArguments({
+        "--raw",
+        QString("--format=%1").arg(QString::fromStdString(audio_fmt_)),
+        "--device=@DEFAULT_SOURCE@",
+    });
+    audio_capture_->setStandardOutputFile(QString::fromStdString(audio_tmp));
+    audio_capture_->start();
+    if (audio_capture_->waitForStarted(2000)) {
+        audio_ok_ = true;
+        audio_tmp_path_ = audio_tmp;
+    } else {
+        audio_capture_.reset();
+    }
+
+    video_tmp_path_ = video_tmp;
     current_file_ = filepath;
     recording_ = true;
     post_frames_remaining_ = max_post_frames_;
@@ -106,19 +177,40 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
 
 void Recorder::stopRecording() {
     if (!recording_.load()) return;
-    cv::VideoWriter writer_to_close = writer_;
-    std::string path = current_file_;
+
+    ClipClose clip;
+    clip.writer = std::move(writer_);
+    clip.video_tmp = video_tmp_path_;
+    clip.audio_tmp = audio_tmp_path_;
+    clip.final = current_file_;
+    clip.audio_fmt = audio_fmt_;
+    clip.audio_rate = audio_rate_;
+    clip.audio_ch = audio_ch_;
+    clip.has_audio = audio_ok_;
+
     writer_ = cv::VideoWriter();
     writer_open_ = false;
     recording_ = false;
     paused_ = false;
     current_file_.clear();
+    video_tmp_path_.clear();
+    audio_tmp_path_.clear();
+    audio_ok_ = false;
     post_frames_remaining_ = 0;
 
-    if (writer_to_close.isOpened()) {
+    // stop mic capture
+    if (audio_capture_) {
+        audio_capture_->terminate();
+        if (!audio_capture_->waitForFinished(2000)) {
+            audio_capture_->kill();
+            audio_capture_->waitForFinished(1000);
+        }
+        audio_capture_.reset();
+    }
+
+    if (clip.writer.isOpened()) {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        close_queue_.emplace_back(1, writer_to_close);
-        close_paths_.push_back(path);
+        close_queue_.push_back(std::move(clip));
     }
 }
 

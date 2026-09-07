@@ -9,6 +9,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <functional>
 
+#include "core/audio.h"
 #include "core/detector.h"
 
 namespace ui {
@@ -28,7 +30,7 @@ namespace {
 QString toolButtonStyle(const QString& color, const QString& hover) {
     return QString(
         "QPushButton { background: rgba(30,41,59,0.7); border: 1px solid rgba(255,255,255,0.08);"
-        "border-radius: 6px; color: %1; font-size: 11px; font-weight: 700; padding: 3px 6px; }"
+        "border-radius: 6px; color: %1; font-size: 10px; font-weight: 700; padding: 2px 4px; }"
         "QPushButton:hover { background: rgba(51,65,85,0.9); border-color: %1; color: %2; }"
         "QPushButton:pressed { background: rgba(15,23,42,0.9); }"
         "QPushButton:checked { background: rgba(56,189,248,0.25); border-color: #38bdf8; color: #ffffff; }")
@@ -366,6 +368,9 @@ public:
     QPushButton* night_btn = nullptr;
     QPushButton* freeze_btn = nullptr;
     QPushButton* rec_btn = nullptr;
+    QPushButton* pause_btn = nullptr;
+    QPushButton* stop_btn = nullptr;
+    QPushButton* mic_btn = nullptr;
     QPushButton* hud_btn = nullptr;
     QPushButton* obj_btn = nullptr;
     QPushButton* scan_btn = nullptr;
@@ -375,7 +380,44 @@ public:
     QPushButton* settings_btn = nullptr;
     QPushButton* remove_btn = nullptr;
     QPushButton* edf_btn = nullptr;
+
+    // collapsible mic monitor row (header grows when revealed)
+    QWidget* mic_bar = nullptr;
+    QPushButton* mic_mute_btn = nullptr;
+    QSlider* mic_vol_slider = nullptr;
+    QLabel* mic_vol_label = nullptr;
 };
+
+void CameraWidget::onMicToggled(bool enabled) {
+    if (enabled) {
+        const int id = core::audio::startMonitor();
+        if (id <= 0) {
+            // Never fail silently: revert the button.
+            QSignalBlocker blocker(header_->mic_btn);
+            header_->mic_btn->setChecked(false);
+            qWarning("camera_widget: pulse loopback failed for %s",
+                     camera_->name().c_str());
+            return;
+        }
+        mic_module_id_ = id;
+        mic_enabled_ = true;
+        header_->mic_bar->show();
+        header_->setFixedHeight(64);
+        // Apply the knob so the perceived "mic volume" matches the UI.
+        core::audio::setSourceMute(false);
+        core::audio::setSourceVolume(header_->mic_vol_slider->value());
+        header_->mic_mute_btn->blockSignals(true);
+        header_->mic_mute_btn->setChecked(false);
+        header_->mic_mute_btn->blockSignals(false);
+        header_->mic_mute_btn->setText("🔊");
+    } else {
+        if (mic_module_id_ > 0) core::audio::stopMonitor(mic_module_id_);
+        mic_module_id_ = -1;
+        mic_enabled_ = false;
+        header_->mic_bar->hide();
+        header_->setFixedHeight(38);
+    }
+}
 
 CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera, QWidget* parent)
     : QWidget(parent), camera_(std::move(camera)) {
@@ -421,9 +463,13 @@ void CameraWidget::buildHeader() {
     header_->setStyleSheet(
         "background: rgba(15,23,42,0.85); border-top-left-radius: 10px; border-top-right-radius: 10px;"
         "border-bottom: 1px solid rgba(255,255,255,0.08);");
-    auto* hdr = new QHBoxLayout(header_);
-    hdr->setContentsMargins(10, 2, 8, 2);
-    hdr->setSpacing(4);
+    auto* outer = new QVBoxLayout(header_);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    auto* hdr = new QHBoxLayout;
+    hdr->setContentsMargins(8, 2, 6, 2);
+    hdr->setSpacing(2);
+    outer->addLayout(hdr);
 
     header_->status_icon = new QLabel("●");
     header_->status_icon->setStyleSheet("color: #00ffcc; font-size: 13px; background: transparent;");
@@ -432,6 +478,7 @@ void CameraWidget::buildHeader() {
     header_->name_label = new QLabel(QString::fromStdString(camera_->name()));
     header_->name_label->setStyleSheet(
         "color: #f8fafc; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; background: transparent;");
+    header_->name_label->setMinimumWidth(0);
 
     header_->rec_indicator = new QLabel("● REC");
     header_->rec_indicator->setStyleSheet(
@@ -449,13 +496,22 @@ void CameraWidget::buildHeader() {
         btn = new QPushButton(text);
         btn->setToolTip(tip);
         btn->setStyleSheet(toolButtonStyle(color, hover));
+        btn->setFixedHeight(22);
+        // icon-only buttons stay compact; text buttons (labels) get a bit more
+        btn->setFixedWidth((text == QLatin1String("REC") || text == QLatin1String("HUD") ||
+                            text == QLatin1String("OBJ") || text == QLatin1String("CRT"))
+                               ? 36 : 26);
         hdr->addWidget(btn);
     };
 
     add_tool(header_->snap_btn, "📸", "Capture HD Snapshot Watermark", "#facc15", "#fde047");
     add_tool(header_->night_btn, "🌙", "Toggle Digital Night Vision (CLAHE Enhancer)", "#c084fc", "#e879f9");
     add_tool(header_->freeze_btn, "❄", "Freeze/Unfreeze frame stream", "#38bdf8", "#7dd3fc");
-    add_tool(header_->rec_btn, "REC", "Record on motion trigger", "#f43f5e", "#fda4af");
+    add_tool(header_->rec_btn, "REC", "Record clips on motion (with mic audio)", "#f43f5e", "#fda4af");
+    // pause/stop appear only while armed, next to REC
+    add_tool(header_->pause_btn, "⏸", "Pause / Resume armed recording", "#fbbf24", "#fde047");
+    add_tool(header_->stop_btn, "■", "Stop recording now", "#f43f5e", "#fda4af");
+    add_tool(header_->mic_btn, "🎤", "Live-monitor this microphone", "#4ade80", "#86efac");
     add_tool(header_->hud_btn, "HUD", "Toggle Sci-Fi Tactical Reticles", "#38bdf8", "#7dd3fc");
     add_tool(header_->obj_btn, "OBJ", "Toggle YOLO Object Labels", "#fb923c", "#fdba74");
     add_tool(header_->scan_btn, "CRT", "Toggle CRT Scanlines", "#4ade80", "#86efac");
@@ -473,6 +529,49 @@ void CameraWidget::buildHeader() {
             &CameraWidget::onDynamicFramerateToggled);
     add_tool(header_->remove_btn, "✕", "Remove camera module", "#f43f5e", "#fda4af");
 
+    // ---- collapsible mic monitor row (hidden until 🎤 on) ----
+    header_->mic_bar = new QWidget;
+    header_->mic_bar->setStyleSheet(
+        "background: rgba(15,23,42,0.95); border-top: 1px solid rgba(255,255,255,0.06);");
+    auto* mrow = new QHBoxLayout(header_->mic_bar);
+    mrow->setContentsMargins(10, 1, 8, 3);
+    mrow->setSpacing(8);
+
+    auto* mic_lab = new QLabel("LIVE MIC");
+    mic_lab->setStyleSheet(
+        "color: #4ade80; font-size: 10px; font-weight: 800; background: transparent;");
+
+    header_->mic_mute_btn = new QPushButton("🔊");
+    header_->mic_mute_btn->setToolTip("Mute / unmute this microphone");
+    header_->mic_mute_btn->setStyleSheet(toolButtonStyle("#4ade80", "#86efac"));
+    header_->mic_mute_btn->setCheckable(true);
+    header_->mic_mute_btn->setFixedWidth(28);
+
+    header_->mic_vol_slider = new QSlider(Qt::Horizontal);
+    header_->mic_vol_slider->setRange(0, 150);
+    header_->mic_vol_slider->setValue(100);
+    header_->mic_vol_slider->setFixedWidth(120);
+    header_->mic_vol_slider->setFixedHeight(16);
+    header_->mic_vol_slider->setToolTip("Microphone input volume (capture)");
+    header_->mic_vol_slider->setStyleSheet(
+        "QSlider::groove:horizontal { height: 3px; background: rgba(255,255,255,0.15); border-radius: 2px; }"
+        "QSlider::handle:horizontal { width: 8px; height: 12px; margin: -5px 0; border-radius: 3px;"
+        " background: #4ade80; }");
+
+    header_->mic_vol_label = new QLabel("100%");
+    header_->mic_vol_label->setStyleSheet(
+        "color: #86efac; font-size: 10px; font-weight: 700; background: transparent;");
+    header_->mic_vol_label->setMinimumWidth(32);
+
+    mrow->addWidget(mic_lab);
+    mrow->addWidget(header_->mic_mute_btn);
+    mrow->addWidget(header_->mic_vol_slider);
+    mrow->addWidget(header_->mic_vol_label);
+    mrow->addStretch();
+    header_->mic_bar->hide();
+    outer->addWidget(header_->mic_bar);
+
+    // ---- connections ----
     connect(header_->snap_btn, &QPushButton::clicked, this, [this] { canvas_->takeSnapshot(); });
 
     header_->night_btn->setCheckable(true);
@@ -484,8 +583,53 @@ void CameraWidget::buildHeader() {
             [this](bool v) { canvas_->setFrozen(v); });
 
     header_->rec_btn->setCheckable(true);
-    connect(header_->rec_btn, &QPushButton::toggled, this,
-            [this](bool v) { emit recordingToggled(v); });
+    connect(header_->rec_btn, &QPushButton::toggled, this, [this](bool v) {
+        recording_ = v;
+        header_->pause_btn->setVisible(v);
+        header_->stop_btn->setVisible(v);
+        if (v) {
+            header_->pause_btn->blockSignals(true);
+            header_->pause_btn->setChecked(false);
+            header_->pause_btn->blockSignals(false);
+            header_->pause_btn->setText("⏸");
+        }
+        emit recordingToggled(v);
+    });
+
+    header_->pause_btn->setCheckable(true);
+    header_->pause_btn->setVisible(false);
+    header_->stop_btn->setVisible(false);
+    connect(header_->pause_btn, &QPushButton::toggled, this, [this](bool v) {
+        header_->pause_btn->setText(v ? "▶" : "⏸");
+        emit pauseRecordingRequested();
+    });
+
+    connect(header_->stop_btn, &QPushButton::clicked, this, [this] {
+        recording_ = false;
+        header_->rec_btn->blockSignals(true);
+        header_->rec_btn->setChecked(false);
+        header_->rec_btn->blockSignals(false);
+        header_->pause_btn->setVisible(false);
+        header_->stop_btn->setVisible(false);
+        emit stopRecordingRequested();
+    });
+
+    audio_available_ = core::audio::captureAvailable();
+    header_->mic_btn->setVisible(audio_available_);
+    header_->mic_btn->setCheckable(true);
+    connect(header_->mic_btn, &QPushButton::toggled, this, &CameraWidget::onMicToggled);
+    connect(header_->mic_mute_btn, &QPushButton::toggled, this,
+            [this](bool m) {
+                core::audio::setSourceMute(m);
+                header_->mic_mute_btn->setText(m ? "🔇" : "🔊");
+                header_->mic_mute_btn->setToolTip(m ? "Unmute this microphone"
+                                                    : "Mute this microphone");
+            });
+    connect(header_->mic_vol_slider, &QSlider::valueChanged, this,
+            [this](int v) {
+                header_->mic_vol_label->setText(QString("%1%").arg(v));
+                if (mic_enabled_) core::audio::setSourceVolume(v);
+            });
 
     header_->hud_btn->setCheckable(true);
     header_->hud_btn->setChecked(true);
@@ -643,6 +787,7 @@ void CameraWidget::resizeEvent(QResizeEvent* event) {
 }
 
 void CameraWidget::updateFrame(core::DetectionResult result) {
+    const bool paused = result.paused;
     if (footer_fps_)
         footer_fps_->setText(QString("%1 FPS").arg(result.fps, 0, 'f', 1));
     if (perf_label_) {
@@ -659,6 +804,7 @@ void CameraWidget::updateFrame(core::DetectionResult result) {
     }
     canvas_->updateFrame(std::move(result));
     setRecordingState(recording_);
+    setPausedState(paused);
 }
 
 void CameraWidget::setRecordingState(bool rec) {
@@ -668,7 +814,13 @@ void CameraWidget::setRecordingState(bool rec) {
     header_->rec_btn->blockSignals(false);
 }
 
-void CameraWidget::setPausedState(bool paused) { canvas_->update(); }
+void CameraWidget::setPausedState(bool paused) {
+    if (!header_->pause_btn->isVisible()) return;
+    header_->pause_btn->blockSignals(true);
+    header_->pause_btn->setChecked(paused);
+    header_->pause_btn->blockSignals(false);
+    header_->pause_btn->setText(paused ? "▶" : "⏸");
+}
 
 void CameraWidget::setShowNightVision(bool v) {
     canvas_->setShowNightVision(v);

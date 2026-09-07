@@ -2,21 +2,26 @@
 
 #include <opencv2/opencv.hpp>
 
+#include <QProcess>
+
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
 namespace core {
 
-// Event-triggered H.264 clip recorder.
+// Event-triggered A/V clip recorder.
 //
-// Port notes vs. Python core/recorder.py:
-//  - pre_sec*30 frame pre-buffer (deque, dropped when no motion)
-//  - post_sec*30 tail frames after motion stops
-//  - dedicated writer thread + bounded queue (max 300)
-//  - codec fallback: avc1 -> H264 -> mp4v -> MJPG
+// Video: OpenCV VideoWriter with codec fallback (avc1 -> H264 -> mp4v -> MJPG),
+//   the same proven path as Python core/recorder.py so H.264 clips are
+//   produced without hard/soft decode issues on this host.
+// Audio: the default Pulse source is captured to a raw PCM file by a `parec`
+//   subprocess for the duration of the clip (no stdin feeding required).
+// Mux: at clip finalize the writer thread runs `ffmpeg` over the two files
+//   (video + raw audio) to produce the final clip with an AAC audio track.
 class Recorder {
 public:
     Recorder(std::string camera_name, std::string output_dir = "recordings",
@@ -34,7 +39,16 @@ public:
     std::string currentFile() const;
 
 private:
+    struct ClipClose {
+        cv::VideoWriter writer;
+        std::string video_tmp, audio_tmp, final;
+        std::string audio_fmt;
+        int audio_rate = 0, audio_ch = 0;
+        bool has_audio = false;
+    };
+
     void writerLoop();
+    void muxClip(ClipClose clip);
     void startRecording(const cv::Mat& frame, double fps = 15.0);
 
     std::string camera_name_;
@@ -45,6 +59,7 @@ private:
     cv::VideoWriter writer_;
     bool writer_open_ = false;
     std::string current_file_;
+    std::string video_tmp_path_;
     std::atomic<bool> recording_{false};
     std::atomic<bool> paused_{false};
 
@@ -52,9 +67,15 @@ private:
     int max_pre_frames_, max_post_frames_;
     int post_frames_remaining_ = 0;
 
-    std::deque<std::pair<int, cv::Mat>> write_queue_;  // {cmd, frame}; cmd 0=write 1=close
-    std::deque<std::pair<int, cv::VideoWriter>> close_queue_;
-    std::deque<std::string> close_paths_;
+    // audio capture state (main thread, its sole owner)
+    std::unique_ptr<QProcess> audio_capture_;
+    std::string audio_fmt_;
+    int audio_rate_ = 0, audio_ch_ = 0;
+    bool audio_ok_ = false;
+    std::string audio_tmp_path_;
+
+    std::deque<std::pair<int, cv::Mat>> write_queue_;  // {0=write, frame}
+    std::deque<ClipClose> close_queue_;
     std::mutex queue_mutex_;
     std::atomic<bool> running_{true};
     std::thread writer_thread_;
