@@ -511,6 +511,27 @@ std::vector<CameraFormat> CameraSource::enumerateFormats() const {
 // static discovery
 // ---------------------------------------------------------------------------
 
+namespace {
+// The kernel registers the PRIMARY capture node of each V4L2 (UVC) device in
+// /dev/v4l/by-path as "<usb-path>-video-index0"; companion nodes (metadata,
+// secondary capture) get -index1/more. Guessing by index parity is wrong: the
+// Microdia 0c45:63ee's capture node is video3 (odd) while the Suyin 064e:a116
+// exposes BOTH nodes at even indices (video2/video4). A node with no by-path
+// entry at all is treated as primary for safety (non-USB V4L2 devices).
+bool isPrimaryCaptureNode(int idx) {
+    const QString target = QString("/dev/video%1").arg(idx);
+    QDir by_path("/dev/v4l/by-path");
+    bool matched_any = false;
+    for (const QFileInfo& e :
+         by_path.entryInfoList(QDir::Files | QDir::System | QDir::NoDotAndDotDot)) {
+        if (e.symLinkTarget() != target) continue;
+        matched_any = true;
+        if (e.fileName().endsWith("-video-index0")) return true;  // primary capture
+    }
+    return !matched_any;  // no by-path entry -> cannot classify, keep it
+}
+}  // namespace
+
 std::vector<int> CameraSource::usbCaptureIndices() {
     std::vector<int> probe_devs;
     QProcess proc;
@@ -526,12 +547,22 @@ std::vector<int> CameraSource::usbCaptureIndices() {
                                    current_caps.toLower().contains("ir");
                 bool ok = false;
                 int idx = stripped.mid(10).toInt(&ok);
-                if (ok && !is_metadata && idx % 2 == 0)
+                if (ok && !is_metadata && isPrimaryCaptureNode(idx))
                     probe_devs.push_back(idx);
             }
         }
     }
-    if (probe_devs.empty()) return {0, 1, 2};
+    if (probe_devs.empty()) {
+        // Fallback: enumerate the nodes the kernel actually registered,
+        // taking the primary capture node of each device.
+        QDir dev("/dev");
+        for (const QString& e : dev.entryList({"video[0-9]*"})) {
+            bool ok = false;
+            int idx = e.mid(5).toInt(&ok);
+            if (ok && isPrimaryCaptureNode(idx)) probe_devs.push_back(idx);
+        }
+        std::sort(probe_devs.begin(), probe_devs.end());
+    }
     return probe_devs;
 }
 
