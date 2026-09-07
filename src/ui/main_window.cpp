@@ -1,6 +1,7 @@
 #include "ui/main_window.h"
 
 #include "core/paths.h"
+#include "core/audio.h"
 #include "ui/about_dialog.h"
 #include "ui/face_manager_dialog.h"
 #include "ui/recordings_dialog.h"
@@ -751,7 +752,11 @@ void MainWindow::onCameraOpenFailed(QString cid, bool silent) {
 
 void MainWindow::createWidget(const QString& cid, const core::CameraConfig& cfg) {
     auto camera = cameras_.value(cid);
-    auto* widget = new CameraWidget(camera);
+    auto* widget = new CameraWidget(camera, mic_volume_);
+    connect(widget, &CameraWidget::micVolumeChanged, this, [this](int v) {
+        mic_volume_ = std::clamp(v, 0, 150);
+        saveSettings();
+    });
     connect(widget, &CameraWidget::removeRequested, this, [this, cid] { removeCamera(cid); });
     connect(widget, &CameraWidget::spotlightRequested, this, [this, widget] { toggleSpotlight(widget); });
     connect(widget, &CameraWidget::popoutRequested, this, [this, widget] { detachCamera(widget); });
@@ -1171,6 +1176,15 @@ void MainWindow::loadSavedSettings() {
     poll_combo_->setCurrentText(QString::number(s.poll_rate));
     polls_per_sec_ = s.poll_rate;
 
+    // Mic volume: restore the persisted value; a fresh install (no key) applies
+    // the 20 % default and muting once so the capture level/state matches the
+    // UI out of the box (privacy: nothing listens in before the user tunes in).
+    mic_volume_ = std::clamp(s.mic_volume, 0, 150);
+    if (!s.mic_volume_set && core::audio::captureAvailable()) {
+        core::audio::setSourceVolume(mic_volume_);
+        core::audio::setSourceMute(true);
+    }
+
     sens_slider_->setValue(s.motion_threshold);
 
     motion_cb_->setChecked(s.module_motion);
@@ -1269,6 +1283,8 @@ void MainWindow::saveSettings() {
     s.contrast = light_contrast_val_;
     s.saturation = light_saturation_val_;
     s.warmth = light_warmth_val_;
+
+    s.mic_volume = mic_volume_;
 
     s.clahe_clip = clahe_clip_slider_->value() / 10.0;
     s.clahe_tile = clahe_tile_slider_->value();

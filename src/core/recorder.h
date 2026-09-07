@@ -69,6 +69,7 @@ private:
 
     // audio capture state (main thread, its sole owner)
     std::unique_ptr<QProcess> audio_capture_;
+    qint64 audio_capture_pid_ = 0;
     std::string audio_fmt_;
     int audio_rate_ = 0, audio_ch_ = 0;
     bool audio_ok_ = false;

@@ -173,6 +173,7 @@ private:
     QString current_theme_ = "Cyberpunk Neon";
     int grid_cols_ = 2;
     int polls_per_sec_ = 30;
+    int mic_volume_ = 20;   // live-monitor capture volume (persisted)
     QString spotlight_cid_;
 
     // event-log dedup

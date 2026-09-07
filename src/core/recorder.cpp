@@ -143,6 +143,7 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     audio::sourceSpec(&audio_rate_, &audio_ch_, &audio_fmt_);
     audio_ok_ = false;
     audio_tmp_path_.clear();
+    audio_capture_pid_ = 0;
     if (audio_capture_) audio_capture_.reset();
     audio_capture_ = std::make_unique<QProcess>();
     audio_capture_->setProgram("parec");
@@ -156,6 +157,9 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     if (audio_capture_->waitForStarted(2000)) {
         audio_ok_ = true;
         audio_tmp_path_ = audio_tmp;
+        audio_capture_pid_ = audio_capture_->processId();
+        if (audio_capture_pid_ > 0)
+            audio::registerCapturePid(audio_capture_pid_);
     } else {
         audio_capture_.reset();
     }
@@ -200,6 +204,8 @@ void Recorder::stopRecording() {
 
     // stop mic capture
     if (audio_capture_) {
+        if (audio_capture_pid_ > 0) audio::unregisterCapturePid(audio_capture_pid_);
+        audio_capture_pid_ = 0;
         audio_capture_->terminate();
         if (!audio_capture_->waitForFinished(2000)) {
             audio_capture_->kill();

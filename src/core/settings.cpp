@@ -55,6 +55,11 @@ Settings SettingsStore::load() {
     s.saturation = lighting.value("saturation").toInt(s.saturation);
     s.warmth = lighting.value("warmth").toInt(s.warmth);
 
+    if (root.contains("mic_volume")) {
+        s.mic_volume = root.value("mic_volume").toInt(s.mic_volume);
+        s.mic_volume_set = true;
+    }
+
     QJsonObject clahe = root.value("clahe").toObject();
     s.clahe_clip = clahe.value("clip").toDouble(s.clahe_clip);
     s.clahe_tile = clahe.value("tile").toInt(s.clahe_tile);
@@ -122,6 +127,8 @@ void SettingsStore::save(const Settings& s) {
     lighting.insert("saturation", s.saturation);
     lighting.insert("warmth", s.warmth);
     root.insert("lighting", lighting);
+
+    root.insert("mic_volume", s.mic_volume);
 
     QJsonObject clahe;
     clahe.insert("clip", s.clahe_clip);

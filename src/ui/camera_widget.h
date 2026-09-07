@@ -23,7 +23,9 @@ class CameraWidget : public QWidget {
     Q_OBJECT
 public:
     explicit CameraWidget(std::shared_ptr<core::CameraSource> camera,
+                          int mic_volume = 20,
                           QWidget* parent = nullptr);
+    ~CameraWidget() override;
 
     std::shared_ptr<core::CameraSource> camera() const { return camera_; }
 
@@ -77,6 +79,7 @@ signals:
     void fpsChanged(int fps);
     void pixelFormatChanged(const QString& fmt);
     void dynamicFramerateToggled(int value);
+    void micVolumeChanged(int percent);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -118,6 +121,7 @@ private:
     int mic_module_id_ = -1;
     bool audio_available_ = false;
     bool mic_enabled_ = false;
+    int mic_volume_ = 20;
     void onMicToggled(bool enabled);
 };
 

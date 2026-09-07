@@ -419,8 +419,9 @@ void CameraWidget::onMicToggled(bool enabled) {
     }
 }
 
-CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera, QWidget* parent)
-    : QWidget(parent), camera_(std::move(camera)) {
+CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera,
+                           int mic_volume, QWidget* parent)
+    : QWidget(parent), camera_(std::move(camera)), mic_volume_(mic_volume) {
     setMinimumSize(320, 220);
     setObjectName("cameraWidget");
     buildUi();
@@ -433,6 +434,13 @@ CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera, QWidget* 
     connect(edf_timer_, &QTimer::timeout, this, &CameraWidget::refreshDynamicFramerate);
     edf_timer_->start();
     QTimer::singleShot(0, this, &CameraWidget::refreshDynamicFramerate);
+}
+
+CameraWidget::~CameraWidget() {
+    // Never leave the live mic loopback behind when the window closes.
+    if (mic_module_id_ > 0) core::audio::stopMonitor(mic_module_id_);
+    mic_module_id_ = -1;
+    mic_enabled_ = false;
 }
 
 void CameraWidget::buildUi() {
@@ -549,7 +557,7 @@ void CameraWidget::buildHeader() {
 
     header_->mic_vol_slider = new QSlider(Qt::Horizontal);
     header_->mic_vol_slider->setRange(0, 150);
-    header_->mic_vol_slider->setValue(100);
+    header_->mic_vol_slider->setValue(std::clamp(mic_volume_, 0, 150));
     header_->mic_vol_slider->setFixedWidth(120);
     header_->mic_vol_slider->setFixedHeight(16);
     header_->mic_vol_slider->setToolTip("Microphone input volume (capture)");
@@ -558,7 +566,7 @@ void CameraWidget::buildHeader() {
         "QSlider::handle:horizontal { width: 8px; height: 12px; margin: -5px 0; border-radius: 3px;"
         " background: #4ade80; }");
 
-    header_->mic_vol_label = new QLabel("100%");
+    header_->mic_vol_label = new QLabel(QString("%1%").arg(mic_volume_));
     header_->mic_vol_label->setStyleSheet(
         "color: #86efac; font-size: 10px; font-weight: 700; background: transparent;");
     header_->mic_vol_label->setMinimumWidth(32);
@@ -627,8 +635,10 @@ void CameraWidget::buildHeader() {
             });
     connect(header_->mic_vol_slider, &QSlider::valueChanged, this,
             [this](int v) {
+                mic_volume_ = v;
                 header_->mic_vol_label->setText(QString("%1%").arg(v));
                 if (mic_enabled_) core::audio::setSourceVolume(v);
+                emit micVolumeChanged(v);
             });
 
     header_->hud_btn->setCheckable(true);

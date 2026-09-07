@@ -45,5 +45,18 @@ bool stopMonitor(int module_id);
 bool setSourceVolume(int percent);
 bool setSourceMute(bool mute);
 
+// Track a live `parec` capture started by a Recorder so a hard-killed app can
+// still terminate it (best-effort — never rely on this for normal shutdown).
+void registerCapturePid(long pid);
+void unregisterCapturePid(long pid);
+
+// Best-effort hard cleanup: unload every loopback this app loaded and
+// terminate any tracked capture. Idempotent; safe to call repeatedly.
+void cleanupAll();
+
+// Register cleanupAll() for normal exit (atexit) and for SIGTERM/SIGINT/SIGHUP
+// so the mic never outlives the app even when it is killed.
+void installCleanupHandlers();
+
 }  // namespace audio
 }  // namespace core

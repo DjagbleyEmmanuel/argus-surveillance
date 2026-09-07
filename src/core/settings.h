@@ -53,6 +53,12 @@ struct Settings {
     int saturation = 100;
     int warmth = 0;
 
+    // Live-monitor capture volume (0..150 %) for the default Pulse source.
+    // First-launch default is 20 %; mic_volume_set turns true once a value has
+    // been persisted so the one-time apply is not repeated on every launch.
+    int mic_volume = 20;
+    bool mic_volume_set = false;
+
     // Task 2 CLAHE night-vision tuning
     double clahe_clip = 3.5;
     int clahe_tile = 8;

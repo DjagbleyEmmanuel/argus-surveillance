@@ -4,6 +4,11 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <mutex>
+#include <unistd.h>
+#include <vector>
 
 namespace core {
 namespace audio {
@@ -21,6 +26,39 @@ int runPulse(const QStringList& args, QString* out = nullptr, int timeout_ms = 2
     }
     if (out) *out = QString::fromLocal8Bit(p.readAllStandardOutput());
     return p.exitCode();
+}
+
+// Registry of everything this app started in PulseAudio, so cleanup can undo
+// it even when the process is killed (no destructors run in that case).
+std::mutex g_reg_mutex;
+std::vector<int> g_monitors;      // module-loopback ids
+std::vector<long> g_capture_pids;  // live `parec` child processes
+std::atomic<bool> g_cleaned{false};
+
+void doCleanup() {
+    bool expected = false;
+    if (!g_cleaned.compare_exchange_strong(expected, true)) return;
+
+    std::vector<int> monitors;
+    std::vector<long> pids;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mutex);
+        monitors = std::move(g_monitors);
+        pids = std::move(g_capture_pids);
+    }
+    for (int mid : monitors)
+        runPulse({QStringLiteral("unload-module"), QString::number(mid)});
+    for (long pid : pids)
+        ::kill(static_cast<pid_t>(pid), SIGTERM);
+}
+
+void onExit() { doCleanup(); }
+
+extern "C" void onTermSignal(int sig) {
+    // Best-effort in a signal context: best we can do without destructors is
+    // tear down what we started before leaving for good.
+    doCleanup();
+    _exit(128 + sig);
 }
 
 }  // namespace
@@ -101,13 +139,47 @@ int startMonitor() {
     if (rc != 0) return -1;
     bool ok = false;
     const int module_id = out.trimmed().toInt(&ok);
-    return (ok && module_id > 0) ? module_id : -1;
+    if (!ok || module_id <= 0) return -1;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mutex);
+        g_monitors.push_back(module_id);
+    }
+    return module_id;
 }
 
 bool stopMonitor(int module_id) {
     if (module_id <= 0) return false;
-    return runPulse({QStringLiteral("unload-module"),
-                     QString::number(module_id)}) == 0;
+    const bool ok = runPulse({QStringLiteral("unload-module"),
+                              QString::number(module_id)}) == 0;
+    std::lock_guard<std::mutex> lk(g_reg_mutex);
+    g_monitors.erase(std::remove(g_monitors.begin(), g_monitors.end(), module_id),
+                     g_monitors.end());
+    return ok;
+}
+
+void registerCapturePid(long pid) {
+    if (pid <= 0) return;
+    std::lock_guard<std::mutex> lk(g_reg_mutex);
+    g_capture_pids.push_back(pid);
+}
+
+void unregisterCapturePid(long pid) {
+    std::lock_guard<std::mutex> lk(g_reg_mutex);
+    g_capture_pids.erase(std::remove(g_capture_pids.begin(), g_capture_pids.end(), pid),
+                         g_capture_pids.end());
+}
+
+void cleanupAll() { doCleanup(); }
+
+void installCleanupHandlers() {
+    std::atexit(&onExit);
+    struct sigaction sa{};
+    sa.sa_handler = &onTermSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
 }
 
 bool setSourceVolume(int percent) {

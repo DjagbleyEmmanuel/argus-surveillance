@@ -8,11 +8,16 @@
 #include <algorithm>
 #include <thread>
 
+#include "core/audio.h"
 #include "ui/main_window.h"
 
 int main(int argc, char* argv[]) {
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling, true);
     QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps, true);
+
+    // The mic must not outlive the app even if it is killed: unload loopbacks
+    // and terminate any in-flight parec capture on exit / SIGTERM/SIGINT/SIGHUP.
+    core::audio::installCleanupHandlers();
 
     QApplication app(argc, argv);
     app.setApplicationName("Argus");
