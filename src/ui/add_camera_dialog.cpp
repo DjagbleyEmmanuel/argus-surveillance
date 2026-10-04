@@ -118,8 +118,11 @@ void AddCameraDialog::onRefreshUsb() {
 void AddCameraDialog::onScanFinished(std::vector<core::UsbCamera> cams) {
     refresh_btn_->setEnabled(true);
     refresh_btn_->setText("🔄 Refresh");
-    scan_thread_->deleteLater();
-    scan_thread_ = nullptr;
+    if (scan_thread_) {
+        scan_thread_->wait();  // run() has only just returned
+        scan_thread_->deleteLater();
+        scan_thread_ = nullptr;
+    }
 
     int cur = usb_list_->currentRow();
     usb_cameras_ = std::move(cams);

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace core {
 
@@ -22,6 +23,10 @@ namespace core {
 //   subprocess for the duration of the clip (no stdin feeding required).
 // Mux: at clip finalize the writer thread runs `ffmpeg` over the two files
 //   (video + raw audio) to produce the final clip with an AAC audio track.
+//
+// Threading: the *writer thread is the sole owner of the VideoWriter handle*.
+// The producer (the per-camera pipeline main loop) only ever posts commands, so
+// a clip can never be finalised while a frame write is in flight.
 class Recorder {
 public:
     Recorder(std::string camera_name, std::string output_dir = "recordings",
@@ -32,31 +37,35 @@ public:
     void stopRecording();
     void pause();
     void resume();
-    void stop();  // full shutdown (join writer thread)
+    void stop();  // full shutdown (drain + join writer thread)
 
     bool isRecording() const { return recording_.load(); }
     bool isPaused() const { return paused_.load(); }
     std::string currentFile() const;
 
 private:
-    struct ClipClose {
-        cv::VideoWriter writer;
-        std::string video_tmp, audio_tmp, final;
-        std::string audio_fmt;
+    enum class JobType { Open, Write, Close };
+
+    struct Job {
+        JobType type = JobType::Write;
+        cv::Mat frame;                 // Write
+        cv::VideoWriter writer;        // Open  (moved into the writer thread)
+        std::vector<cv::Mat> pre;      // Open  (pre-roll frames, oldest first)
+        // Close
+        std::string video_tmp, audio_tmp, final, audio_fmt;
         int audio_rate = 0, audio_ch = 0;
         bool has_audio = false;
     };
 
     void writerLoop();
-    void muxClip(ClipClose clip);
+    void muxClip(Job& clip);
     void startRecording(const cv::Mat& frame, double fps = 15.0);
 
     std::string camera_name_;
     std::string output_dir_;
     int pre_sec_, post_sec_;
 
-    std::mutex lock_;
-    cv::VideoWriter writer_;
+    cv::VideoWriter writer_;         // producer side, only before it is handed off
     bool writer_open_ = false;
     std::string current_file_;
     std::string video_tmp_path_;
@@ -67,7 +76,7 @@ private:
     int max_pre_frames_, max_post_frames_;
     int post_frames_remaining_ = 0;
 
-    // audio capture state (main thread, its sole owner)
+    // audio capture state (producer thread, its sole owner)
     std::unique_ptr<QProcess> audio_capture_;
     qint64 audio_capture_pid_ = 0;
     std::string audio_fmt_;
@@ -75,8 +84,7 @@ private:
     bool audio_ok_ = false;
     std::string audio_tmp_path_;
 
-    std::deque<std::pair<int, cv::Mat>> write_queue_;  // {0=write, frame}
-    std::deque<ClipClose> close_queue_;
+    std::deque<Job> jobs_;
     std::mutex queue_mutex_;
     std::atomic<bool> running_{true};
     std::thread writer_thread_;

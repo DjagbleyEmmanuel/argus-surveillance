@@ -91,6 +91,11 @@ private:
     void buildFooter();
     void toggleSettingsPanel();
     void refreshDynamicFramerate();
+    void refreshHealth();
+    // Fit as many tool buttons as the current card width allows, dropping the
+    // lowest-priority ones instead of letting them overlap the camera name.
+    void updateHeaderLayout();
+    QString elideName(int width) const;
     void onDynamicFramerateToggled(bool checked);
 
     std::shared_ptr<core::CameraSource> camera_;
@@ -113,9 +118,17 @@ private:
     bool edf_supported_ = false;
     int edf_value_ = -1;
     QTimer* edf_timer_ = nullptr;
+    QTimer* health_timer_ = nullptr;
+    bool online_shown_ = true;
 
     bool settings_open_ = false;
     bool recording_ = false;
+    // Last values pushed to the footer / state buttons, so updateFrame() can
+    // skip redundant widget updates.
+    QString footer_text_;
+    QString perf_text_;
+    bool recording_shown_ = false;
+    bool paused_shown_ = false;
 
     // PulseAudio live-monitor state (loopback module id, -1 when off)
     int mic_module_id_ = -1;

@@ -61,9 +61,10 @@ extern "C" void onTermSignal(int sig) {
     _exit(128 + sig);
 }
 
-}  // namespace
-
-bool captureAvailable() {
+// Cached once per process. This spawns a `pactl info` child (up to 2 s), and it
+// is queried from every CameraWidget constructor plus MainWindow startup — so
+// with N cameras it used to freeze the GUI for up to 2*N seconds.
+bool probeCaptureAvailable() {
     QString out;
     // PulseAudio (or a PipeWire-compatible server) must answer and expose a
     // default source. No "default" source => nothing to capture => hide mic UI.
@@ -76,6 +77,13 @@ bool captureAvailable() {
         }
     }
     return false;
+}
+
+}  // namespace
+
+bool captureAvailable() {
+    static const bool ok = probeCaptureAvailable();
+    return ok;
 }
 
 std::string defaultSourceName() {

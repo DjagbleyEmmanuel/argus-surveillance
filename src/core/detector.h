@@ -39,7 +39,10 @@ public:
 
     const std::vector<DetectedObject>& motionBoxes() const { return motion_boxes_; }
     bool motionDetected() const { return motion_detected_; }
-    void setThreshold(int t) { threshold_ = t; }
+    // Minimum foreground pixel count (at process resolution) for the frame to
+    // count as "motion". This is the GUI Motion Sensitivity slider, in px.
+    void setThreshold(int t) { threshold_ = t > 0 ? t : 1; }
+    int threshold() const { return threshold_; }
 
     // Sci-Fi corner-bracket reticle + crosshair + label tag (draws in place).
     static void drawTacticalBox(cv::Mat& frame, int x, int y, int w, int h,

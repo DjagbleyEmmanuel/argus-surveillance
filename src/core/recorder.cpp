@@ -3,8 +3,10 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QStringList>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -19,9 +21,12 @@ Recorder::Recorder(std::string camera_name, std::string output_dir,
       output_dir_(std::move(output_dir)),
       pre_sec_(pre_sec),
       post_sec_(post_sec),
-      max_pre_frames_(pre_sec * 30),
-      max_post_frames_(post_sec * 30) {
+      max_pre_frames_(std::max(1, pre_sec * 30)),
+      max_post_frames_(std::max(1, post_sec * 30)) {
     std::replace(camera_name_.begin(), camera_name_.end(), ' ', '_');
+    // Strip anything that would break the output path.
+    for (char& c : camera_name_)
+        if (c == '/' || c == '\\') c = '_';
     QDir().mkpath(QString::fromStdString(output_dir_));
     writer_thread_ = std::thread(&Recorder::writerLoop, this);
 }
@@ -29,47 +34,63 @@ Recorder::Recorder(std::string camera_name, std::string output_dir,
 Recorder::~Recorder() { stop(); }
 
 void Recorder::writerLoop() {
-    while (running_) {
-        cv::Mat frame;
-        ClipClose clip;
-        bool have = false;
-        int cmd = -1;
+    // Sole owner of the VideoWriter handle. Commands are consumed in FIFO
+    // order, so a clip's frames are always written before its Close is
+    // processed and the handle released.
+    cv::VideoWriter active;
+    for (;;) {
+        Job job;
+        bool got = false;
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (!write_queue_.empty()) {
-                cmd = 0;
-                frame = write_queue_.front().second;
-                write_queue_.pop_front();
-                have = true;
-            } else if (!close_queue_.empty()) {
-                cmd = 1;
-                clip = std::move(close_queue_.front());
-                close_queue_.pop_front();
-                have = true;
+            if (!jobs_.empty()) {
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+                got = true;
             }
         }
-
-        if (!have) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!got) {
+            // Only leave once the queue is drained: quitting the moment
+            // running_ went false dropped every pending clip on the floor
+            // (left behind as *_v.mp4 temporaries that never got muxed).
+            if (!running_.load()) {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                if (!jobs_.empty()) continue;
+                if (active.isOpened()) active.release();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
             continue;
         }
 
-        if (cmd == 0) {
-            if (writer_open_) {
-                try { writer_.write(frame); } catch (...) {}
-            }
-        } else {
-            try { clip.writer.release(); } catch (...) {}
-            muxClip(std::move(clip));
+        switch (job.type) {
+            case JobType::Open:
+                if (active.isOpened()) active.release();
+                active = std::move(job.writer);
+                for (const auto& f : job.pre)
+                    if (active.isOpened()) {
+                        try { active.write(f); } catch (...) {}
+                    }
+                break;
+            case JobType::Write:
+                if (active.isOpened() && !job.frame.empty()) {
+                    try { active.write(job.frame); } catch (...) {}
+                }
+                break;
+            case JobType::Close:
+                if (active.isOpened()) active.release();
+                muxClip(job);
+                break;
         }
     }
 }
 
-void Recorder::muxClip(ClipClose clip) {
-    static const bool has_ffmpeg =
-        QFileInfo("/usr/bin/ffmpeg").exists();
+void Recorder::muxClip(Job& clip) {
+    static const QString ffmpeg_path =
+        QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    const bool has_ffmpeg = !ffmpeg_path.isEmpty();
 
-    const auto audio_ok = clip.has_audio && has_ffmpeg &&
+    const bool audio_ok = clip.has_audio && has_ffmpeg &&
         QFileInfo(QString::fromStdString(clip.audio_tmp)).size() > 0;
 
     if (!audio_ok) {
@@ -80,7 +101,7 @@ void Recorder::muxClip(ClipClose clip) {
     }
 
     QProcess ff;
-    ff.setProgram("ffmpeg");
+    ff.setProgram(ffmpeg_path);
     ff.setArguments({
         "-hide_banner", "-loglevel", "error", "-y",
         "-i", QString::fromStdString(clip.video_tmp),
@@ -100,8 +121,7 @@ void Recorder::muxClip(ClipClose clip) {
         ff.kill();
         ff.waitForFinished(1000);
         // keep a valid video-only clip instead of the mux failure
-        qWarning("recorder: ffmpeg mux failed for %s",
-                 clip.final.c_str());
+        qWarning("recorder: ffmpeg mux failed for %s", clip.final.c_str());
         std::rename(clip.video_tmp.c_str(), clip.final.c_str());
         std::remove(clip.audio_tmp.c_str());
     }
@@ -111,7 +131,7 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     if (recording_.load()) return;
 
     std::string timestamp =
-        QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss").toStdString();
+        QDateTime::currentDateTime().toString("yyyyMMdd_HHmmsszzz").toStdString();
     std::string base = camera_name_ + "_" + timestamp;
     std::string video_tmp = output_dir_ + "/" + base + "_v.mp4";
     std::string audio_tmp = output_dir_ + "/" + base + "_a.raw";
@@ -120,20 +140,16 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
 
     // codec fallback selection (avoids Intel iHD / VAAPI decode errors)
     const char* codecs[] = {"avc1", "H264", "mp4v", "MJPG"};
-    writer_open_ = false;
+    cv::VideoWriter writer;
     for (const char* codec : codecs) {
         cv::VideoWriter trial;
-        int fourcc = cv::VideoWriter::fourcc(codec[0], codec[1], codec[2], codec[3]);
-        if (trial.open(video_tmp, fourcc, fps, cv::Size(w, h))) {
-            writer_ = std::move(trial);
-            writer_open_ = true;
+        const int fourcc = cv::VideoWriter::fourcc(codec[0], codec[1], codec[2], codec[3]);
+        if (trial.open(video_tmp, fourcc, fps > 0 ? fps : 15.0, cv::Size(w, h))) {
+            writer = std::move(trial);
             break;
         }
     }
-    if (!writer_open_) {
-        writer_ = cv::VideoWriter();
-        return;
-    }
+    if (!writer.isOpened()) return;  // no codec worked; stay disarmed
 
     // start mic capture for this clip BEFORE frames are written so the audio
     // begins at (or just before) the start of the video
@@ -150,7 +166,7 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     audio_capture_->setArguments({
         "--raw",
         QString("--format=%1").arg(QString::fromStdString(audio_fmt_)),
-        "--device=@DEFAULT_SOURCE@",
+        QString("--device=@DEFAULT_SOURCE@"),
     });
     audio_capture_->setStandardOutputFile(QString::fromStdString(audio_tmp));
     audio_capture_->start();
@@ -158,8 +174,7 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
         audio_ok_ = true;
         audio_tmp_path_ = audio_tmp;
         audio_capture_pid_ = audio_capture_->processId();
-        if (audio_capture_pid_ > 0)
-            audio::registerCapturePid(audio_capture_pid_);
+        if (audio_capture_pid_ > 0) audio::registerCapturePid(audio_capture_pid_);
     } else {
         audio_capture_.reset();
     }
@@ -169,40 +184,33 @@ void Recorder::startRecording(const cv::Mat& frame, double fps) {
     recording_ = true;
     post_frames_remaining_ = max_post_frames_;
 
-    // flush pre-buffer into the writer
+    // Hand the writer plus the pre-roll to the writer thread. The triggering
+    // frame is the last pre_buffer_ entry and is posted separately by
+    // writeFrame(); including it here duplicated it at the head of every clip.
+    Job open;
+    open.type = JobType::Open;
+    open.writer = std::move(writer);
+    open.pre.reserve(pre_buffer_.size());
+    for (size_t i = 0; i < pre_buffer_.size(); ++i) {
+        if (i + 1 == pre_buffer_.size()) break;  // == current frame
+        open.pre.push_back(pre_buffer_[i]);
+    }
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        for (const auto& buf : pre_buffer_) {
-            if (write_queue_.size() >= 300) break;
-            write_queue_.emplace_back(0, buf);
+        if (jobs_.size() > 900) {
+            // Writer is hopelessly behind; drop the clip rather than grow
+            // without bound (each queued frame is a full-resolution copy).
+            jobs_.clear();
         }
+        jobs_.push_back(std::move(open));
     }
+    writer_open_ = true;
 }
 
 void Recorder::stopRecording() {
     if (!recording_.load()) return;
 
-    ClipClose clip;
-    clip.writer = std::move(writer_);
-    clip.video_tmp = video_tmp_path_;
-    clip.audio_tmp = audio_tmp_path_;
-    clip.final = current_file_;
-    clip.audio_fmt = audio_fmt_;
-    clip.audio_rate = audio_rate_;
-    clip.audio_ch = audio_ch_;
-    clip.has_audio = audio_ok_;
-
-    writer_ = cv::VideoWriter();
-    writer_open_ = false;
-    recording_ = false;
-    paused_ = false;
-    current_file_.clear();
-    video_tmp_path_.clear();
-    audio_tmp_path_.clear();
-    audio_ok_ = false;
-    post_frames_remaining_ = 0;
-
-    // stop mic capture
+    // Stop the mic first so the raw capture stops growing while ffmpeg reads it.
     if (audio_capture_) {
         if (audio_capture_pid_ > 0) audio::unregisterCapturePid(audio_capture_pid_);
         audio_capture_pid_ = 0;
@@ -214,10 +222,31 @@ void Recorder::stopRecording() {
         audio_capture_.reset();
     }
 
-    if (clip.writer.isOpened()) {
+    Job close;
+    close.type = JobType::Close;
+    close.video_tmp = video_tmp_path_;
+    close.audio_tmp = audio_tmp_path_;
+    close.final = current_file_;
+    close.audio_fmt = audio_fmt_;
+    close.audio_rate = audio_rate_;
+    close.audio_ch = audio_ch_;
+    close.has_audio = audio_ok_;
+    {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        close_queue_.push_back(std::move(clip));
+        // Any Write jobs still queued for this clip are dropped on purpose:
+        // their writer handle has already been released by the writer thread.
+        while (!jobs_.empty() && jobs_.back().type == JobType::Write) jobs_.pop_back();
+        jobs_.push_back(std::move(close));
     }
+
+    writer_open_ = false;
+    recording_ = false;
+    paused_ = false;
+    current_file_.clear();
+    video_tmp_path_.clear();
+    audio_tmp_path_.clear();
+    audio_ok_ = false;
+    post_frames_remaining_ = 0;
 }
 
 void Recorder::pause() { paused_ = true; }
@@ -226,9 +255,14 @@ void Recorder::resume() { paused_ = false; }
 void Recorder::writeFrame(const cv::Mat& frame, bool motion_detected) {
     if (frame.empty()) return;
 
+    // Pre-buffer: keep a private copy (the capture ring is shared) but recycle
+    // the allocations. This used to `clone()` a full-resolution frame on every
+    // single frame — at 1080p that is a 6 MB alloc + memcpy 30x/second per
+    // camera, i.e. hundreds of MB/s of churn for a 2-second ring.
     if (static_cast<int>(pre_buffer_.size()) >= max_pre_frames_)
         pre_buffer_.pop_front();
-    pre_buffer_.push_back(frame.clone());
+    pre_buffer_.emplace_back().create(frame.size(), frame.type());
+    frame.copyTo(pre_buffer_.back());
 
     if (paused_.load()) return;
 
@@ -237,16 +271,20 @@ void Recorder::writeFrame(const cv::Mat& frame, bool motion_detected) {
         if (!recording_.load()) startRecording(frame);
     }
 
-    if (recording_.load() && writer_open_) {
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (write_queue_.size() < 300)
-                write_queue_.emplace_back(0, frame.clone());
-        }
-        if (!motion_detected) {
-            post_frames_remaining_--;
-            if (post_frames_remaining_ <= 0) stopRecording();
-        }
+    if (!recording_.load() || !writer_open_) return;
+
+    Job write;
+    write.type = JobType::Write;
+    write.frame.create(frame.size(), frame.type());
+    frame.copyTo(write.frame);
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (jobs_.size() < 300) jobs_.push_back(std::move(write));
+    }
+
+    if (!motion_detected) {
+        post_frames_remaining_--;
+        if (post_frames_remaining_ <= 0) stopRecording();
     }
 }
 

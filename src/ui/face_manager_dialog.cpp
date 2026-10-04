@@ -118,20 +118,42 @@ void FaceManagerDialog::buildUi() {
     capture_timer_->setInterval(400);
     connect(capture_timer_, &QTimer::timeout, this, &FaceManagerDialog::autoCaptureTick);
 
+    // The "live preview" only refreshed on enrollment events, so it sat on a
+    // single still frame for the whole time the dialog was open.
+    preview_timer_ = new QTimer(this);
+    preview_timer_->setInterval(500);
+    connect(preview_timer_, &QTimer::timeout, this, &FaceManagerDialog::refreshPreview);
+    preview_timer_->start();
+
     refreshPreview();
+}
+
+void FaceManagerDialog::reject() {
+    if (capturing_) stopAutoCapture(false);
+    if (preview_timer_) preview_timer_->stop();
+    // Never leave a deferred retrain pending: the recogniser would keep serving
+    // the stale model.
+    if (recognizer_) recognizer_->deferRetrain(false);
+    QDialog::reject();
+}
+
+void FaceManagerDialog::accept() {
+    if (capturing_) stopAutoCapture(false);
+    if (preview_timer_) preview_timer_->stop();
+    if (recognizer_) recognizer_->deferRetrain(false);
+    QDialog::accept();
 }
 
 void FaceManagerDialog::refreshPreview() {
     if (!frame_provider_) return;
     cv::Mat frame = frame_provider_();
     if (frame.empty()) return;
-    cv::Mat rgb;
-    cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
-    QImage qimg(rgb.data, rgb.cols, rgb.rows,
-                static_cast<int>(rgb.step), QImage::Format_RGB888);
-    QPixmap pix = QPixmap::fromImage(qimg).scaled(
-        160, 120, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    preview_lbl_->setPixmap(pix);
+    cv::cvtColor(frame, rgb_, cv::COLOR_BGR2RGB);
+    QImage qimg(rgb_.data, rgb_.cols, rgb_.rows,
+                static_cast<int>(rgb_.step), QImage::Format_RGB888);
+    preview_lbl_->setPixmap(QPixmap::fromImage(qimg).scaled(
+        preview_lbl_->width(), preview_lbl_->height(), Qt::KeepAspectRatio,
+        Qt::SmoothTransformation));
 }
 
 void FaceManagerDialog::startAutoCapture() {
@@ -149,6 +171,10 @@ void FaceManagerDialog::startAutoCapture() {
     capture_count_ = 0;
     capture_target_ = samples_spin_->value();
     capturing_ = true;
+    // Batch the retrain: enrolling N samples used to rebuild the whole LBPH
+    // model N times (each pass reads and trains on every existing sample), so
+    // auto-capture visibly stuttered for large databases.
+    recognizer_->deferRetrain(true);
     progress_bar_->setMaximum(capture_target_);
     progress_bar_->setValue(0);
     progress_bar_->setVisible(true);
@@ -184,6 +210,8 @@ void FaceManagerDialog::stopAutoCapture(bool success) {
     capture_timer_->stop();
     capturing_ = false;
     auto_cap_btn_->setEnabled(true);
+    // One retrain for the whole burst.
+    recognizer_->deferRetrain(false);
     if (success) {
         QString name = name_input_->text().trimmed();
         status_lbl_->setText(

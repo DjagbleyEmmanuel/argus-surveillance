@@ -2,6 +2,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -45,21 +46,28 @@ public:
     float minSizePercent() const { return min_size_percent_; }
     float darkGate() const { return dark_gate_; }
 
-    bool isEnabled() const { return enabled_ && !net_.empty(); }
+    bool isEnabled() const {
+        // net_ is swapped wholesale by loadModel(); reading it unsynchronised
+        // from a worker thread while the GUI loads custom weights is a race.
+        std::lock_guard<std::mutex> lock(infer_lock_);
+        return enabled_.load() && !net_.empty() && !output_layers_.empty();
+    }
     bool isBundled() const { return is_bundled_; }
     const std::string& modelName() const { return model_name_; }
     const std::vector<std::string>& classes() const { return classes_; }
     std::string backendName() const { return backend_name_; }
 
 private:
-    bool verifyBackend();  // tiny forward pass to confirm CUDA works
+    // Tiny forward pass to confirm a backend/target pair works.
+    // Callers must hold infer_lock_.
+    bool verifyBackendLocked();
     std::vector<DetectedObject> filterStable(std::vector<DetectedObject>&& raw);
 
     cv::dnn::Net net_;
-    std::mutex infer_lock_;  // serialises inference across camera threads
+    mutable std::mutex infer_lock_;  // serialises inference + model swaps
 
     std::vector<std::string> classes_;
-    std::vector<std::string> output_layers_;
+    std::vector<cv::String> output_layers_;
 
     std::string models_dir_;
     std::string model_name_ = "yolov4-tiny";
@@ -71,7 +79,7 @@ private:
     float min_size_percent_;
     float dark_gate_;
 
-    bool enabled_ = false;
+    std::atomic<bool> enabled_{false};
     bool is_bundled_ = true;
 
     struct StableEntry {

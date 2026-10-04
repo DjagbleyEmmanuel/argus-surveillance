@@ -21,6 +21,8 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
+#include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
@@ -32,26 +34,172 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 namespace ui {
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle(QString("Argus Tactical Vision Suite  —  v%1").arg(ARGUS_VERSION));
     setWindowIcon(QIcon(":/icons/app.png"));
-    setMinimumSize(1280, 720);
+    setMinimumSize(1024, 640);
     resize(1600, 950);
 
     object_detector_ = std::make_shared<core::ObjectDetector>(core::modelsDir());
     face_recognizer_ = std::make_shared<core::FaceRecognizer>("faces");
 
     setupUi();
+    buildMenuBar();
+
+    // Debounced settings writer. Every slider/checkbox used to call
+    // saveSettings() directly, i.e. one full JSON serialise + fsync per tick of
+    // every slider (20+ full writes during startup alone).
+    save_timer_ = new QTimer(this);
+    save_timer_->setSingleShot(true);
+    save_timer_->setInterval(400);
+    connect(save_timer_, &QTimer::timeout, this, &MainWindow::saveSettingsNow);
+
+    // Nothing refreshed the status bar or the camera list on its own, so both
+    // went stale the moment a camera dropped: the counts froze at whatever they
+    // were when the feed last changed.
+    status_timer_ = new QTimer(this);
+    status_timer_->setInterval(1000);
+    connect(status_timer_, &QTimer::timeout, this, [this] {
+        refreshStatus();
+        refreshCamList();
+    });
+
     detectCameras();
-    loadSavedSettings();
+    loadSavedSettings();  // UI state now; camera restore is deferred
+    status_timer_->start();
 
     connect(this, &MainWindow::cameraOpened, this, &MainWindow::onCameraOpened);
     connect(this, &MainWindow::cameraOpenFailed, this, &MainWindow::onCameraOpenFailed);
+}
+
+// ---------------------------------------------------------------------------
+// menu bar (keyboard-driven access to everything in the header + drawer)
+// ---------------------------------------------------------------------------
+void MainWindow::buildMenuBar() {
+    QMenu* m_cam = menuBar()->addMenu("&Cameras");
+    QAction* a_add = m_cam->addAction("&Add Camera…");
+    a_add->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_A));
+    connect(a_add, &QAction::triggered, this, &MainWindow::onAddCamera);
+    QAction* a_rescan = m_cam->addAction("&Re-scan USB Devices");
+    a_rescan->setShortcut(QKeySequence(Qt::Key_F5));
+    connect(a_rescan, &QAction::triggered, this, [this] {
+        detectCameras();
+        statusBar()->showMessage("Re-scanning USB cameras…", 3000);
+    });
+    m_cam->addSeparator();
+    QAction* a_stop = m_cam->addAction("Stop && Clear All");
+    a_stop->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Delete));
+    connect(a_stop, &QAction::triggered, this, [this] {
+        for (auto& [cid, t] : timers_.toStdMap()) { t->stop(); t->deleteLater(); }
+        timers_.clear();
+        for (auto& [cid, cam] : cameras_.toStdMap()) cam->stop();
+        for (auto& [cid, w] : workers_.toStdMap()) w->stop();
+        closeAllDetached();
+        for (auto& [cid, w] : widgets_.toStdMap()) w->deleteLater();
+        cameras_.clear();
+        workers_.clear();
+        widgets_.clear();
+        last_rec_state_.clear();
+        known_unavailable_.clear();  // user asked for an empty list: honour it
+        spotlight_cid_.clear();
+        cached_media_bytes_ = -1;
+        refreshGrid();
+        refreshCamList();
+        refreshStatus();
+        scheduleSave();
+    });
+
+    QMenu* m_view = menuBar()->addMenu("&View");
+    for (int i = 0; i < 3; ++i) {
+        QAction* a = m_view->addAction(
+            QString("Layout %1").arg(i + 1).replace("Layout 1", "Spotlight (1)"));
+        a->setShortcut(QKeySequence(Qt::CTRL | Qt::Key(i + 1)));
+        a->setCheckable(true);
+        a->setChecked(grid_combo_->currentIndex() == i);
+        connect(a, &QAction::triggered, this, [this, i] {
+            grid_combo_->setCurrentIndex(i);  // drives grid_cols_ + refreshGrid()
+        });
+        layout_actions_.append(a);
+    }
+    m_view->addSeparator();
+    QAction* a_toggle_drawer = m_view->addAction("Toggle &Controls Drawer");
+    a_toggle_drawer->setShortcut(QKeySequence(Qt::Key_F6));
+    connect(a_toggle_drawer, &QAction::triggered, this, [this] { drawer_handle_->click(); });
+    QAction* a_spot = m_view->addAction("Toggle S&potlight (first feed)");
+    a_spot->setShortcut(QKeySequence(Qt::Key_F11));
+    connect(a_spot, &QAction::triggered, this, [this] {
+        if (widgets_.isEmpty()) return;
+        QString cid = spotlight_cid_.isEmpty() ? widgets_.keys().first() : QString();
+        if (cid.isEmpty()) return;
+        toggleSpotlight(widgets_.value(cid));
+    });
+
+    QMenu* m_media = menuBar()->addMenu("&Media");
+    QAction* a_gal = m_media->addAction("Recordings & Gallery…");
+    a_gal->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    connect(a_gal, &QAction::triggered, this, [this] {
+        RecordingsDialog dlg("recordings", "snapshots", this);
+        dlg.exec();
+        cached_media_bytes_ = -1;
+        refreshStatus();
+    });
+    QAction* a_faces = m_media->addAction("&Face Database…");
+    a_faces->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_F));
+    connect(a_faces, &QAction::triggered, this, &MainWindow::openFaceManager);
+
+    QMenu* m_help = menuBar()->addMenu("&Help");
+    QAction* a_about = m_help->addAction("&About Argus");
+    a_about->setShortcut(QKeySequence::HelpContents);
+    connect(a_about, &QAction::triggered, this, [this] {
+        AboutDialog dlg(this);
+        dlg.exec();
+    });
+    QAction* a_cams = m_help->addAction("Camera &Diagnostics…");
+    connect(a_cams, &QAction::triggered, this, &MainWindow::showCameraDiagnostics);
+}
+
+void MainWindow::openFaceManager() {
+    FaceManagerDialog dlg(face_recognizer_, [this]() -> cv::Mat {
+        for (auto* w : widgets_) {
+            cv::Mat f = w->latestFrame();
+            if (!f.empty()) return f;
+        }
+        return cv::Mat();
+    }, this);
+    dlg.exec();
+}
+
+void MainWindow::showCameraDiagnostics() {
+    const auto detected = core::CameraSource::detectUsbCameras();
+    QStringList lines;
+    lines << QString("Detected capture nodes: %1").arg(detected.size());
+    for (const auto& c : detected)
+        lines << QString("  • %1  →  index %2").arg(QString::fromStdString(c.label))
+                     .arg(c.index);
+    lines << QString();
+    lines << QString("Active feeds:");
+    if (cameras_.isEmpty()) {
+        lines << QString("  (none)");
+    } else {
+        for (const auto& [cid, cam] : cameras_.toStdMap()) {
+            auto res = cam->resolution();
+            lines << QString("  • %1  [%2]  %3x%4 @ %5 fps — %6")
+                         .arg(QString::fromStdString(cam->name()),
+                              QString::fromStdString(cam->statusString()))
+                         .arg(res.first).arg(res.second)
+                         .arg(cam->fps(), 0, 'f', 1)
+                         .arg(QString::fromStdString(cam->sourceUrl()));
+        }
+    }
+    QMessageBox::information(this, "Camera Diagnostics",
+                             lines.join('\n'));
 }
 
 // ===========================================================================
@@ -88,7 +236,7 @@ void MainWindow::setupUi() {
             this, [this](const QString& name) {
                 current_theme_ = name;
                 setStyleSheet(buildStylesheet(name));
-                saveSettings();
+                scheduleSave();
             });
 
     h->addWidget(new QLabel("Layout:"));
@@ -100,6 +248,8 @@ void MainWindow::setupUi() {
                 grid_cols_ = (idx == 0) ? 1 : (idx == 1 ? 2 : 3);
                 spotlight_cid_.clear();
                 refreshGrid();
+                for (int i = 0; i < layout_actions_.size(); ++i)
+                    layout_actions_.at(i)->setChecked(i == idx);
             });
 
     auto* recordings_btn = new QPushButton("🎬 Gallery");
@@ -107,6 +257,7 @@ void MainWindow::setupUi() {
     connect(recordings_btn, &QPushButton::clicked, this, [this] {
         RecordingsDialog dlg("recordings", "snapshots", this);
         dlg.exec();
+        cached_media_bytes_ = -1;
         refreshStatus();
     });
 
@@ -115,16 +266,7 @@ void MainWindow::setupUi() {
     connect(add_btn, &QPushButton::clicked, this, &MainWindow::onAddCamera);
 
     auto* face_db_btn = new QPushButton("👤 Face DB");
-    connect(face_db_btn, &QPushButton::clicked, this, [this] {
-        FaceManagerDialog dlg(face_recognizer_, [this]() -> cv::Mat {
-            for (auto* w : widgets_) {
-                cv::Mat f = w->latestFrame();
-                if (!f.empty()) return f;
-            }
-            return cv::Mat();
-        }, this);
-        dlg.exec();
-    });
+    connect(face_db_btn, &QPushButton::clicked, this, &MainWindow::openFaceManager);
 
     auto* about_btn = new QPushButton("ℹ About");
     connect(about_btn, &QPushButton::clicked, this, [this] {
@@ -227,7 +369,7 @@ QWidget* MainWindow::buildControlPanel() {
     connect(record_cb_, &QCheckBox::toggled, this, [this](bool v) {
         setGlobalModule("recording", v);
         refreshStatus();
-        saveSettings();
+        scheduleSave();
     });
     d->addWidget(motion_cb_);
     d->addWidget(human_cb_);
@@ -297,7 +439,7 @@ QWidget* MainWindow::buildControlPanel() {
         connect(slider, &QSlider::valueChanged, this, [this, fmt, value_label](int v) {
             value_label->setText(fmt(v));
             refreshYoloLabel();
-            saveSettings();
+            scheduleSave();
         });
         yl->addWidget(slider);
         yl->addWidget(val_lbl);
@@ -327,7 +469,7 @@ QWidget* MainWindow::buildControlPanel() {
                 int v = t.toInt(&ok);
                 if (ok) object_detector_->setInputSize(v);
                 refreshYoloLabel();
-                saveSettings();
+                scheduleSave();
             });
     yl->addWidget(yolo_size_combo_);
 
@@ -430,7 +572,7 @@ QWidget* MainWindow::buildControlPanel() {
             [this, clip_val](int v) {
                 clip_val->setText(QString("%1 (%2)").arg(v).arg(v / 10.0, 0, 'f', 1));
                 applyClaheToAll();
-                saveSettings();
+                scheduleSave();
             });
     QLabel* tile_val = nullptr;
     add_clahe_row("Tile Size:", clahe_tile_slider_, tile_val, 2, 16, 8, "");
@@ -438,7 +580,7 @@ QWidget* MainWindow::buildControlPanel() {
             [this, tile_val](int v) {
                 tile_val->setText(QString::number(v));
                 applyClaheToAll();
-                saveSettings();
+                scheduleSave();
             });
 
     auto add_clahe_cb = [&](const QString& label, QCheckBox*& cb, bool checked) {
@@ -452,7 +594,7 @@ QWidget* MainWindow::buildControlPanel() {
     for (auto* cb : {clahe_denoise_cb_, clahe_gamma_cb_, clahe_desat_cb_}) {
         connect(cb, &QCheckBox::toggled, this, [this](bool) {
             applyClaheToAll();
-            saveSettings();
+            scheduleSave();
         });
     }
     l->addWidget(clahe_grp);
@@ -515,7 +657,7 @@ QWidget* MainWindow::buildControlPanel() {
                 if (!ok) return;
                 polls_per_sec_ = v;
                 for (auto& [cid, timer] : timers_.toStdMap()) timer->setInterval(1000 / v);
-                saveSettings();
+                scheduleSave();
             });
     pg->addWidget(poll_combo_);
 
@@ -553,19 +695,21 @@ QWidget* MainWindow::buildControlPanel() {
         if (reply != QMessageBox::Yes) return;
         for (auto& [cid, t] : timers_.toStdMap()) { t->stop(); t->deleteLater(); }
         timers_.clear();
-        for (auto& [cid, cam] : cameras_.toStdMap()) cam->stop();
         for (auto& [cid, w] : workers_.toStdMap()) w->stop();
-        for (auto& [cid, win] : detached_.toStdMap()) win->close();
-        detached_.clear();
+        for (auto& [cid, cam] : cameras_.toStdMap()) cam->stop();
+        closeAllDetached();
         for (auto& [cid, w] : widgets_.toStdMap()) w->deleteLater();
         cameras_.clear();
         workers_.clear();
         widgets_.clear();
+        last_rec_state_.clear();
+        known_unavailable_.clear();  // user asked for an empty list: honour it
         spotlight_cid_.clear();
+        cached_media_bytes_ = -1;
         refreshGrid();
         refreshCamList();
         refreshStatus();
-        saveSettings();
+        scheduleSave();
     });
     l->addWidget(stop_btn);
 
@@ -615,6 +759,11 @@ QScrollArea* MainWindow::wrapInScroll(QWidget* w) {
 
 void MainWindow::detectCameras() {
     usb_cameras_.clear();
+    if (usb_scan_thread_) {
+        usb_scan_thread_->wait();  // never deleteLater() a running QThread
+        usb_scan_thread_->deleteLater();
+        usb_scan_thread_ = nullptr;
+    }
     usb_scan_thread_ = new UsbScanWorker(this);
     connect(usb_scan_thread_, &UsbScanWorker::finishedScan,
             this, &MainWindow::onUsbScanFinished);
@@ -624,8 +773,18 @@ void MainWindow::detectCameras() {
 void MainWindow::onUsbScanFinished(std::vector<core::UsbCamera> cams) {
     usb_cameras_ = std::move(cams);
     if (usb_scan_thread_) {
+        // finishedScan is emitted from run(); the thread is still winding down.
+        usb_scan_thread_->wait();
         usb_scan_thread_->deleteLater();
         usb_scan_thread_ = nullptr;
+    }
+    // Restore the saved feeds only now. The scan stream-probes each node with
+    // v4l2-ctl, and doing that concurrently with our own VideoCapture::open()
+    // on the same node makes one of the two fail ("can't open camera by
+    // index") — the device is single-owner.
+    if (!cameras_restored_) {
+        cameras_restored_ = true;
+        restoreCameras();
     }
 }
 
@@ -659,12 +818,18 @@ void MainWindow::addCamera(const core::CameraConfig& cfg, bool silent) {
         int idx = -1;
         try { idx = std::stoi(cfg.url); } catch (...) {}
         if (idx >= 0) {
+            // Identity comparison, not just index: the same physical device can
+            // come back at a different /dev/videoN after a replug, and the old
+            // check let a second handle onto the same hardware through.
+            const auto ident = core::CameraSource::getUsbIdentity(idx);
             for (const auto& [cid, cam] : cameras_.toStdMap()) {
                 if (cam->sourceType() != core::CameraType::USB) continue;
                 bool same = cam->sourceUrl() == cfg.url;
-                if (cam->usbSysName().empty() == false || cam->usbBusPath().empty() == false) {
-                    auto ident = core::CameraSource::getUsbIdentity(idx);
-                    same = same || cam->usbSysName() == ident.sys_name;
+                if (!cam->usbSysName().empty() || !cam->usbBusPath().empty()) {
+                    if (!cam->usbBusPath().empty() && cam->usbBusPath() == ident.bus_path)
+                        same = true;
+                    if (!cam->usbSysName().empty() && cam->usbSysName() == ident.sys_name)
+                        same = true;
                 }
                 if (same) {
                     if (silent) return;
@@ -677,12 +842,24 @@ void MainWindow::addCamera(const core::CameraConfig& cfg, bool silent) {
         }
     }
 
-    std::string cid_str = "cam_" + std::to_string(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    QString cid = QString::fromStdString(cid_str);
+    // Unique camera id. The previous id came from a millisecond timestamp,
+    // which collides whenever two feeds are added inside the same millisecond
+    // (exactly what happens when restoring a saved config): the second
+    // addCamera() overwrote the first one's pending/worker/widget/timer entries
+    // and one feed was silently lost.
+    static std::atomic<quint64> cam_seq{0};
+    const quint64 seq = ++cam_seq;
+    const QString cid =
+        QStringLiteral("cam_%1_%2")
+            .arg(QString::number(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count()))
+            .arg(seq);
 
-    auto camera = std::make_shared<core::CameraSource>(cfg.name, type, cfg.url, cid_str, cfg.pixel_format);
+    auto camera = std::make_shared<core::CameraSource>(cfg.name, type, cfg.url,
+                                                       cid.toStdString(),
+                                                       cfg.pixel_format);
     // Restore per-camera night-control pref BEFORE open so it is re-applied.
     camera->setDynamicFrameratePref(cfg.edf_value);
     // Open + start on a background thread. camera->open() (and OpenCV's V4L2
@@ -691,22 +868,33 @@ void MainWindow::addCamera(const core::CameraConfig& cfg, bool silent) {
     // are created only once the device is actually online.
     pending_cameras_.insert(cid, camera);
     pending_cfgs_.insert(cid, cfg);
-    // Open on a detached worker thread; start() (which spawns the capture
+    // Open on an owned, joinable thread. start() (which spawns the capture
     // thread) is done on the main thread once the device is confirmed online.
-    std::thread([this, camera, cfg, cid, silent]() {
-        bool ok = camera->open();
-        if (ok)
-            emit cameraOpened(cid, silent);
-        else
-            emit cameraOpenFailed(cid, silent);
-    }).detach();
+    auto* worker = new CameraOpenWorker(cid, camera, silent, this);
+    connect(worker, &CameraOpenWorker::opened, this, &MainWindow::cameraOpened);
+    connect(worker, &CameraOpenWorker::failed, this, &MainWindow::cameraOpenFailed);
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    open_workers_.append(worker);
+    qInfo("  opening '%s' (%s) on worker thread", cfg.name.c_str(), cfg.url.c_str());
+    worker->start();
     refreshStatus();
 }
 
+void MainWindow::forgetOpenWorker(const QString& cid) {
+    for (int i = 0; i < open_workers_.size();) {
+        if (open_workers_.at(i)->cameraId() == cid)
+            open_workers_.removeAt(i);
+        else
+            ++i;
+    }
+}
+
 void MainWindow::onCameraOpened(QString cid, bool silent) {
+    forgetOpenWorker(cid);
     auto camera = pending_cameras_.take(cid);
     auto cfg = pending_cfgs_.take(cid);
-    if (!camera || cfg.url.empty()) return;
+    if (!camera) return;
+    if (cfg.url.empty()) return;
 
     if (cfg.resolution_w > 0 && cfg.resolution_h > 0)
         camera->setResolutionAsync(cfg.resolution_w, cfg.resolution_h);
@@ -737,12 +925,20 @@ void MainWindow::onCameraOpened(QString cid, bool silent) {
     refreshGrid();
     refreshCamList();
     refreshStatus();
-    saveSettings();
+    scheduleSave();
 }
 
 void MainWindow::onCameraOpenFailed(QString cid, bool silent) {
-    pending_cameras_.remove(cid);
-    pending_cfgs_.remove(cid);
+    forgetOpenWorker(cid);
+    const auto cam = pending_cameras_.take(cid);
+    const bool have_cfg = pending_cfgs_.contains(cid);
+    const auto cfg = pending_cfgs_.take(cid);
+    if (cam)
+        qWarning("Camera '%s' (%s) failed to open.", cam->name().c_str(),
+                 cam->sourceUrl().c_str());
+    // Keep the entry so a camera that is merely unplugged / busy at launch
+    // comes back on the next start instead of being silently forgotten.
+    if (silent && have_cfg) known_unavailable_.push_back(cfg);
     refreshStatus();
     if (!silent) {
         QMessageBox::warning(this, "Connection Error",
@@ -755,7 +951,7 @@ void MainWindow::createWidget(const QString& cid, const core::CameraConfig& cfg)
     auto* widget = new CameraWidget(camera, mic_volume_);
     connect(widget, &CameraWidget::micVolumeChanged, this, [this](int v) {
         mic_volume_ = std::clamp(v, 0, 150);
-        saveSettings();
+        scheduleSave();
     });
     connect(widget, &CameraWidget::removeRequested, this, [this, cid] { removeCamera(cid); });
     connect(widget, &CameraWidget::spotlightRequested, this, [this, widget] { toggleSpotlight(widget); });
@@ -765,7 +961,7 @@ void MainWindow::createWidget(const QString& cid, const core::CameraConfig& cfg)
             motion_cb_->isChecked(), human_cb_->isChecked(), face_cb_->isChecked(),
             object_cb_->isChecked(), v, sens_slider_->value());
         refreshStatus();
-        saveSettings();
+        scheduleSave();
     });
     connect(widget, &CameraWidget::stopRecordingRequested, this, [this, cid] {
         if (auto w = workers_.value(cid)) w->stopRecording();
@@ -779,11 +975,11 @@ void MainWindow::createWidget(const QString& cid, const core::CameraConfig& cfg)
         // Queue the V4L2 renegotiation to the capture thread so the GUI
         // stays responsive.
         if (auto cam = cameras_.value(cid)) cam->setResolutionAsync(w, h);
-        saveSettings();
+        scheduleSave();
     });
     connect(widget, &CameraWidget::fpsChanged, this, [this, cid](int fps) {
         if (auto cam = cameras_.value(cid)) cam->setFpsAsync(fps);
-        saveSettings();
+        scheduleSave();
     });
     connect(widget, &CameraWidget::pixelFormatChanged, this, [this, cid](const QString& fmt) {
         // FOURCC change reopens the device on the capture thread.
@@ -802,10 +998,10 @@ void MainWindow::createWidget(const QString& cid, const core::CameraConfig& cfg)
                 }
             }
         }
-        saveSettings();
+        scheduleSave();
     });
     connect(widget, &CameraWidget::dynamicFramerateToggled, this, [this](int) {
-        saveSettings();
+        scheduleSave();
     });
 
     widget->setShowHud(hud_cb_->isChecked());
@@ -849,31 +1045,41 @@ void MainWindow::pollCamera(const QString& cid) {
     auto result = worker->getResult();
     if (!result) return;
 
-    QString now_str = QDateTime::currentDateTime().toString("HH:mm:ss");
     const auto& cam_name = QString::fromStdString(worker->camera()->name());
+
+    // Build the (allocating) timestamp string only once we know an event will
+    // actually be logged. This runs up to 60x/second per camera.
+    auto stamp = [this] { return QDateTime::currentDateTime().toString("HH:mm:ss"); };
 
     if (!result->face_boxes.empty()) {
         const auto& label = QString::fromStdString(result->face_boxes[0].label);
-        QString color = label.contains("KNOWN") ? "#4ade80" : "#38bdf8";
-        addEventLog(QString("[%1] 👤 FACE: %2 — %3").arg(now_str, label, cam_name), color);
+        const QString color = label.contains("KNOWN") ? "#4ade80" : "#38bdf8";
+        addEventLog(QString("[%1] 👤 FACE: %2 — %3").arg(stamp(), label, cam_name), color);
     } else if (!result->human_boxes.empty()) {
-        addEventLog(QString("[%1] 👤 HUMAN TARGET: %2").arg(now_str, cam_name), "#4ade80");
+        addEventLog(QString("[%1] 👤 HUMAN TARGET: %2").arg(stamp(), cam_name), "#4ade80");
     } else if (!result->object_boxes.empty()) {
         std::set<QString> labels;
         for (size_t i = 0; i < result->object_boxes.size() && i < 3; ++i)
             labels.insert(QString::fromStdString(result->object_boxes[i].label));
         QStringList list;
         for (const auto& s : labels) list << s;
-        addEventLog(QString("[%1] 🎯 OBJECTS: %2 — %3").arg(now_str, list.join(", "), cam_name), "#fb923c");
+        addEventLog(QString("[%1] 🎯 OBJECTS: %2 — %3").arg(stamp(), list.join(", "), cam_name), "#fb923c");
     } else if (result->motion_boxes.size() > 2) {
-        addEventLog(QString("[%1] ⚡ MOTION: %2").arg(now_str, cam_name), "#fbbf24");
+        addEventLog(QString("[%1] ⚡ MOTION: %2").arg(stamp(), cam_name), "#fbbf24");
+    }
+
+    // Recording state changes come from the worker, not the button.
+    const bool rec = result->recording;
+    if (rec != last_rec_state_[cid]) {
+        last_rec_state_[cid] = rec;
+        if (auto* w = widgets_.value(cid)) w->setRecordingState(rec);
     }
 
     widget->updateFrame(std::move(*result));
 }
 
 void MainWindow::addEventLog(const QString& text, const QString& color_hex) {
-    qint64 now = QDateTime::currentDateTime().toMSecsSinceEpoch();
+    const qint64 now = QDateTime::currentDateTime().toMSecsSinceEpoch();
     if (!recent_events_.empty() && recent_events_.back().text == text &&
         (now - recent_events_.back().when) < 3000)
         return;
@@ -883,22 +1089,34 @@ void MainWindow::addEventLog(const QString& text, const QString& color_hex) {
     auto* item = new QListWidgetItem(text);
     item->setForeground(QColor(color_hex));
     event_list_->insertItem(0, item);
-    while (event_list_->count() > 80) event_list_->takeItem(event_list_->count() - 1);
+    while (event_list_->count() > 80) delete event_list_->takeItem(event_list_->count() - 1);
 }
 
 void MainWindow::removeCamera(const QString& cid) {
-    if (!cameras_.contains(cid)) return;
+    if (!cameras_.contains(cid)) {
+        // Still opening: cancel it so it cannot pop back up after removal.
+        pending_cameras_.remove(cid);
+        pending_cfgs_.remove(cid);
+        return;
+    }
     if (auto* t = timers_.take(cid)) { t->stop(); t->deleteLater(); }
-    if (auto c = cameras_.value(cid)) c->stop();
+    // Worker first: it owns the frame ring and the recorder for this feed.
     if (auto w = workers_.take(cid)) w->stop();
-    if (auto* win = detached_.take(cid)) win->close();
+    if (auto c = cameras_.value(cid)) c->stop();
+    if (auto* win = detached_.take(cid)) {
+        win->disconnect(this);
+        win->close();
+        win->deleteLater();
+    }
     if (auto* w = widgets_.take(cid)) w->deleteLater();
+    last_rec_state_.remove(cid);
     cameras_.remove(cid);
     if (spotlight_cid_ == cid) spotlight_cid_.clear();
+    cached_media_bytes_ = -1;
     refreshGrid();
     refreshCamList();
     refreshStatus();
-    saveSettings();
+    scheduleSave();
 }
 
 // ===========================================================================
@@ -941,19 +1159,27 @@ void MainWindow::refreshGrid() {
     }
 
     if (attached.empty()) {
-        auto* hint = new QLabel("No active camera feeds.\nClick ⊕ Add Camera to connect a feed.");
-        hint->setAlignment(Qt::AlignCenter);
-        hint->setStyleSheet("font-size: 16px; font-weight: 800; padding: 80px; background: transparent;");
-        grid_layout_->addWidget(hint, 0, 0);
+        // Reuse a single placeholder. It used to be allocated on every refresh
+        // and then simply unparented, leaking a QLabel each time the grid
+        // emptied and refilled.
+        if (!grid_placeholder_) {
+            grid_placeholder_ = new QLabel("No active camera feeds.\n"
+                                           "Click ⊕ Add Camera (Ctrl+A) to connect a feed.");
+            grid_placeholder_->setAlignment(Qt::AlignCenter);
+            grid_placeholder_->setStyleSheet(
+                "font-size: 16px; font-weight: 800; padding: 80px; background: transparent;");
+        }
+        grid_layout_->addWidget(grid_placeholder_, 0, 0);
         drawer_handle_->setVisible(false);
         return;
     }
+    if (grid_placeholder_) grid_placeholder_->setParent(nullptr);
 
     // spotlight mode
     if (!spotlight_cid_.isEmpty() && widgets_.contains(spotlight_cid_) &&
         !detached_.contains(spotlight_cid_)) {
         grid_layout_->addWidget(widgets_.value(spotlight_cid_), 0, 0);
-        body_splitter_->setSizes({1600, 0});
+        body_splitter_->setSizes({width(), 0});
         drawer_->setVisible(false);
         drawer_handle_->setVisible(true);
         drawer_handle_->setText("▶ CONTROLS");
@@ -962,10 +1188,28 @@ void MainWindow::refreshGrid() {
 
     drawer_handle_->setVisible(false);
     drawer_->setVisible(true);
-    body_splitter_->setSizes({1200, 300});
+    // Proportional, not hardcoded pixels: 1200/300 was wrong on any window
+    // that was not 1500 px wide.
+    const int dw = std::clamp(width() * 22 / 100, 260, 460);
+    body_splitter_->setSizes({std::max(1, width() - dw), dw});
 
-    int cols = std::clamp(grid_cols_, 1, 3);
-    for (int i = 0; i < static_cast<int>(attached.size()); ++i) {
+    // Reserve every column of the chosen layout, including the ones no tile
+    // occupies yet. Without this a lone camera absorbed the entire pane (a
+    // single tile stretched to ~1200 px wide and short) because QGridLayout
+    // only shares leftover width between columns that actually contain items.
+    // Empty slots now stay empty, so one feed is a normal tile at one side and
+    // later feeds fill in beside it.
+    const int cols = std::clamp(grid_cols_, 1, 3);
+    const int n = static_cast<int>(attached.size());
+    const int rows = (n + cols - 1) / cols;
+    for (int c = 0; c < cols; ++c) grid_layout_->setColumnStretch(c, 1);
+    for (int c = cols; c < grid_cols_stretched_; ++c) grid_layout_->setColumnStretch(c, 0);
+    grid_cols_stretched_ = cols;
+    for (int r = 0; r < rows; ++r) grid_layout_->setRowStretch(r, 1);
+    for (int r = rows; r < grid_rows_stretched_; ++r) grid_layout_->setRowStretch(r, 0);
+    grid_rows_stretched_ = rows;
+
+    for (int i = 0; i < n; ++i) {
         grid_layout_->addWidget(attached[i], i / cols, i % cols);
     }
 }
@@ -989,23 +1233,36 @@ void MainWindow::refreshCamList() {
 void MainWindow::refreshStatus() {
     int online = 0;
     for (const auto& [cid, cam] : cameras_.toStdMap()) if (cam->isOnline()) ++online;
-    int total = cameras_.size();
+    const int total = cameras_.size();
     int recording = 0;
     for (const auto& [cid, w] : workers_.toStdMap()) if (w->isRecording()) ++recording;
 
-    qint64 total_bytes = 0;
-    QDir dir("recordings");
-    if (dir.exists()) {
-        for (const auto& fi : dir.entryInfoList(QDir::Files)) total_bytes += fi.size();
+    // Cache the directory walk: it runs on every status refresh (1 Hz) plus
+    // every settings write, and it scales with the clip count.
+    if (cached_media_bytes_ < 0) {
+        qint64 total_bytes = 0;
+        for (const QString& d : {QStringLiteral("recordings"), QStringLiteral("snapshots")}) {
+            QDir dir(d);
+            if (!dir.exists()) continue;
+            for (const auto& fi : dir.entryInfoList(QDir::Files | QDir::Hidden))
+                total_bytes += fi.size();
+        }
+        cached_media_bytes_ = total_bytes;
     }
-    double mb = total_bytes / (1024.0 * 1024.0);
+    const double mb = cached_media_bytes_ / (1024.0 * 1024.0);
 
     auto* cam_count = statusBar()->findChild<QLabel*>("camCountLabel");
     auto* storage_count = statusBar()->findChild<QLabel*>("storageCountLabel");
     auto* rec_count = statusBar()->findChild<QLabel*>("recCountLabel");
     if (cam_count) cam_count->setText(QString("Cameras: %1/%2 Online").arg(online).arg(total));
     if (storage_count) storage_count->setText(QString("Disk: %1 MB").arg(mb, 0, 'f', 1));
-    if (rec_count) rec_count->setText(recording > 0 ? QString("● %1 Recording").arg(recording) : "● Idle");
+    if (rec_count) {
+        rec_count->setText(recording > 0 ? QString("● %1 Recording").arg(recording) : "● Idle");
+        rec_count->setStyleSheet(
+            recording > 0
+                ? "color: #f43f5e; font-size: 11px; font-weight: 700;"
+                : "color: #64748b; font-size: 11px; font-weight: 700;");
+    }
 }
 
 void MainWindow::setGlobalModule(const QString& key, bool enabled) {
@@ -1027,7 +1284,7 @@ void MainWindow::setGlobalModule(const QString& key, bool enabled) {
             object_cb_->isChecked(), enabled, sens_slider_->value());
     }
     refreshStatus();
-    saveSettings();
+    scheduleSave();
 }
 
 void MainWindow::refreshYoloLabel() {
@@ -1074,8 +1331,16 @@ int MainWindow::selftestYoloSliders() {
 int MainWindow::selftestCanvas() {
     const auto widgets = widgets_.values();
     if (widgets.isEmpty()) {
-        qInfo("SELFTEST-CANVAS: no camera widgets to exercise.");
+        qInfo("SELFTEST-CANVAS: no camera widgets yet (feeds still connecting).");
         return 1;
+    }
+    // Also require a real frame: exercising the paint path against an empty
+    // canvas proves nothing.
+    for (auto* w : widgets) {
+        if (w->latestFrame().empty()) {
+            qInfo("SELFTEST-CANVAS: waiting for the first frame.");
+            return 1;
+        }
     }
     for (auto* w : widgets) {
         QPushButton* zoom = nullptr;
@@ -1151,13 +1416,13 @@ void MainWindow::onLightingChange(int) {
     light_saturation_val_ = light_saturation_->value();
     light_warmth_val_ = light_warmth_->value();
     for (auto* w : widgets_) applyLightingTo(w);
-    saveSettings();
+    scheduleSave();
 }
 
 void MainWindow::onLightModeChanged(int) {
     QString mode = light_mode_combo_->currentData().toString();
     for (auto* w : widgets_) w->setLightMode(mode.toStdString());
-    saveSettings();
+    scheduleSave();
 }
 
 void MainWindow::loadSavedSettings() {
@@ -1237,14 +1502,26 @@ void MainWindow::loadSavedSettings() {
         gpu_label_->setStyleSheet("font-size: 11px; font-weight: 700; padding: 0 8px; color: #fbbf24;");
     }
 
-    for (const auto& cfg : s.cameras) {
+    // Cameras are restored later (see restoreCameras) so the USB discovery
+    // stream-probe cannot contend with our own device opens.
+    pending_camera_cfgs_ = s.cameras;
+    settings_loaded_once_ = true;
+}
+
+void MainWindow::restoreCameras() {
+    qInfo("Restoring %d saved camera feed(s)…", (int)pending_camera_cfgs_.size());
+    for (const auto& cfg : std::as_const(pending_camera_cfgs_)) {
         if (cfg.type == "usb") {
             try {
-                int url = std::stoi(cfg.url);
-                core::CameraConfig resolved = cfg;
-                resolved.url = std::to_string(
+                const int url = std::stoi(cfg.url);
+                const int resolved_idx =
                     core::CameraSource::resolveUsbIndex(cfg.usb_bus_path,
-                                                        cfg.usb_sys_name, url));
+                                                        cfg.usb_sys_name, url);
+                if (resolved_idx != url)
+                    qInfo("  '%s': %s -> /dev/video%d", cfg.name.c_str(),
+                          cfg.url.c_str(), resolved_idx);
+                core::CameraConfig resolved = cfg;
+                resolved.url = std::to_string(resolved_idx);
                 addCamera(resolved, true);
             } catch (...) {
                 addCamera(cfg, true);
@@ -1253,9 +1530,22 @@ void MainWindow::loadSavedSettings() {
             addCamera(cfg, true);
         }
     }
+    pending_camera_cfgs_.clear();
+    // Persist the (possibly re-indexed) list now that we know what is really
+    // present, rather than leaving the pre-restore state to chance.
+    scheduleSave();
+}
+
+void MainWindow::scheduleSave() {
+    if (save_timer_) save_timer_->start();
 }
 
 void MainWindow::saveSettings() {
+    if (save_timer_) save_timer_->stop();
+    saveSettingsNow();
+}
+
+void MainWindow::saveSettingsNow() {
     core::SettingsStore store;
     core::Settings s;
 
@@ -1295,6 +1585,9 @@ void MainWindow::saveSettings() {
     s.poll_rate = polls_per_sec_;
     s.grid_index = grid_combo_->currentIndex();
 
+    // Persist what the user configured, NOT what happens to be connected right
+    // now. A camera that is unplugged, busy or briefly failing at launch used to
+    // be erased from the config, so the feed silently vanished for good.
     for (const auto& [cid, cam] : cameras_.toStdMap()) {
         core::CameraConfig c;
         c.name = cam->name();
@@ -1312,17 +1605,63 @@ void MainWindow::saveSettings() {
         s.cameras.push_back(std::move(c));
     }
 
+    // Re-add saved feeds that are not live *right now*: those that failed to
+    // open (unplugged / busy) and those whose restore has not been attempted
+    // yet. Without these two lists, the debounced write that lands a few
+    // hundred ms after launch — or any save taken while closing before the USB
+    // scan reported back — replaces the configured feeds with an empty list and
+    // the cameras are gone for good.
+    auto already_known = [&](const core::CameraConfig& cfg) {
+        for (const auto& c : s.cameras)
+            if (c.type == cfg.type && c.url == cfg.url &&
+                c.usb_bus_path == cfg.usb_bus_path)
+                return true;
+        return false;
+    };
+    for (const auto& cfg : std::as_const(known_unavailable_))
+        if (!already_known(cfg)) s.cameras.push_back(cfg);
+    for (const auto& cfg : std::as_const(pending_camera_cfgs_))
+        if (!already_known(cfg)) s.cameras.push_back(cfg);
+    // An empty list is only written when the user asked for one (Stop & Clear
+    // All) or has never configured any camera.
+    if (s.cameras.empty() && !settings_loaded_once_) return;
+
     store.save(s);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // Persist synchronously: the debounce timer will never fire again once the
+    // window is gone.
     saveSettings();
-    for (auto& [cid, win] : detached_.toStdMap()) win->close();
-    detached_.clear();
+
+    // Join the background open threads BEFORE anything else. They own a
+    // CameraSource and emit through this object, so they must be quiesced while
+    // it is still fully alive.
+    for (auto* w : open_workers_) w->wait();
+    open_workers_.clear();
+    pending_cameras_.clear();
+    pending_cfgs_.clear();
+
+    closeAllDetached();
     for (auto& [cid, t] : timers_.toStdMap()) t->stop();
-    for (auto& [cid, cam] : cameras_.toStdMap()) cam->stop();
+    // Workers first: their main loops hold the camera frame ring; stopping the
+    // camera underneath them can trip a reconnect storm on the way out.
     for (auto& [cid, w] : workers_.toStdMap()) w->stop();
+    for (auto& [cid, cam] : cameras_.toStdMap()) cam->stop();
     event->accept();
+}
+
+void MainWindow::closeAllDetached() {
+    const auto windows = detached_.values();
+    detached_.clear();
+    for (auto* w : windows) {
+        w->disconnect(this);
+        w->close();
+        // The windows are parentless by design (they must survive a main-window
+        // minimize), so nothing else ever deletes them: without this explicit
+        // delete every detach leaked a top-level window.
+        w->deleteLater();
+    }
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {

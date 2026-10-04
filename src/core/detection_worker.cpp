@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace core {
 
@@ -26,7 +27,9 @@ void DetectionWorker::start() {
 
     motion_detector_ = std::make_unique<MotionDetector>(motion_threshold_.load());
     problem_detector_ = std::make_unique<ProblemDetector>();
-    if (human_enabled_) human_detector_ = std::make_unique<HumanDetector>(300);
+    // No HumanDetector here on purpose: HOG + CascadeClassifier are not
+    // thread-safe, so each side thread owns its own instance (see hogLoop).
+    // Building a throwaway one here just re-read the cascade file per camera.
     if (recording_enabled_)
         recorder_ = std::make_unique<Recorder>(camera_->name());
 
@@ -37,21 +40,20 @@ void DetectionWorker::start() {
 }
 
 void DetectionWorker::stop() {
-    if (!running_.load()) {
-        // still join any lingering threads
-        if (main_thread_.joinable()) main_thread_.join();
-        if (hog_thread_.joinable()) hog_thread_.join();
-        if (yolo_thread_.joinable()) yolo_thread_.join();
-        if (face_thread_.joinable()) face_thread_.join();
-        return;
-    }
     running_ = false;
     stop_event_ = true;
     if (main_thread_.joinable()) main_thread_.join();
     if (hog_thread_.joinable()) hog_thread_.join();
     if (yolo_thread_.joinable()) yolo_thread_.join();
     if (face_thread_.joinable()) face_thread_.join();
-    if (recorder_) recorder_->stop();
+    // Always finalise the recorder, even when start() was never reached or the
+    // worker was already stopped: otherwise an in-flight clip keeps a raw VideoWriter
+    // (and a locked .tmp) alive until the process dies.
+    std::lock_guard<std::mutex> lock(rec_mutex_);
+    if (recorder_) {
+        recorder_->stop();
+        recorder_.reset();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -316,11 +318,16 @@ void DetectionWorker::faceLoop() {
                 --retest_pending;
             } else {
                 auto boxes = face_recognizer_->recognizeFaces(frame, 320);
+                bool any = false;
                 {
                     std::lock_guard<std::mutex> lock(face_lock_);
                     face_boxes_ = std::move(boxes);
+                    any = !face_boxes_.empty();
                 }
-                if (!face_boxes_.empty()) retest_pending = kFaceRetestGap;
+                // Read the count under the lock: the main loop clears
+                // face_boxes_ when the scene-change gate closes, and testing it
+                // here outside the lock was a data race.
+                if (any) retest_pending = kFaceRetestGap;
             }
         }
         std::this_thread::sleep_for(120ms);
@@ -333,9 +340,19 @@ cv::Mat DetectionWorker::nightEnhance(const cv::Mat& frame) {
     int lm = light_mode_.load();
     if (lm == 0) {  // auto: brightness hysteresis on the raw frame
         try {
-            cv::Mat gray;
-            cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
-            double mean = cv::mean(gray)[0];
+            // Probe a thumbnail. The previous full-resolution cvtColor+mean ran
+            // on every frame of every camera purely to pick a threshold, and
+            // the mean of a 64 px downscale is statistically identical.
+            const int probe_w = 64;
+            if (frame.cols > probe_w) {
+                const int probe_h = std::max(1, frame.rows * probe_w / frame.cols);
+                cv::resize(frame, luma_probe_, cv::Size(probe_w, probe_h), 0, 0,
+                           cv::INTER_AREA);
+            } else {
+                luma_probe_ = frame;
+            }
+            cv::cvtColor(luma_probe_, luma_probe_, cv::COLOR_BGR2GRAY);
+            double mean = cv::mean(luma_probe_)[0];
             if (mean < 40) auto_night_.store(true);
             else if (mean > 90) auto_night_.store(false);
         } catch (...) {
@@ -347,26 +364,23 @@ cv::Mat DetectionWorker::nightEnhance(const cv::Mat& frame) {
     if (!night) return frame;
 
     try {
-        cv::Mat out = frame.clone();  // never mutate the shared capture buffer
-
         // 1) pre-CLAHE denoise — CLAHE amplifies sensor noise in the dark, so
         //    a median filter first is the single biggest quality win.
-        cv::Mat work = out;
-        if (clahe_denoise_.load()) cv::medianBlur(out, work, 3);
+        cv::Mat work;
+        if (clahe_denoise_.load()) cv::medianBlur(frame, work, 3);
+        else work = frame;
 
         // 2) CLAHE on the LAB luma channel (preserves color).
-        cv::Mat lab;
-        cv::cvtColor(work, lab, cv::COLOR_BGR2Lab);
-        std::vector<cv::Mat> planes;
-        cv::split(lab, planes);
+        cv::cvtColor(work, lab_, cv::COLOR_BGR2Lab);
+        cv::split(lab_, planes_);
         // Pre-CLAHE luma mean: the gamma and desat thresholds must read the
         // un-enhanced luma (mirrors core/detection_worker.py exactly).
-        const double luma_mean = cv::mean(planes[0])[0];
+        const double luma_mean = cv::mean(planes_[0])[0];
         const int tile = std::max(2, clahe_tile_.load());
         const double clip = std::max(0.5, clahe_clip_.load());
         if (clahe_.empty() || clahe_dirty_.exchange(false))
             clahe_ = cv::createCLAHE(clip, {tile, tile});
-        clahe_->apply(planes[0], planes[0]);
+        clahe_->apply(planes_[0], planes_[0]);
 
         // 3) reactive gamma on the CLAHE'd luma, EMA-smoothed so auto-exposure
         //    bouncing never flickers frame-to-frame.
@@ -374,35 +388,42 @@ cv::Mat DetectionWorker::nightEnhance(const cv::Mat& frame) {
             double g = std::min(1.8, std::max(0.35, 110.0 / std::max(luma_mean, 1.0)));
             gamma_smooth_ = gamma_smooth_ * 0.7 + g * 0.3;
             g = gamma_smooth_;
-            uchar lut[256];
-            for (int i = 0; i < 256; ++i)
-                lut[i] = cv::saturate_cast<uchar>(
-                    std::min(255.0, std::pow(i / 255.0, 1.0 / g) * 255.0));
-            cv::LUT(planes[0], cv::Mat(1, 256, CV_8UC1, lut).clone(), planes[0]);
+            // Rebuild the 256-entry LUT only when gamma actually moved. The old
+            // code evaluated 256 std::pow() calls and allocated a fresh Mat on
+            // every single frame.
+            if (gamma_lut_gamma_ < 0.0 || std::abs(g - gamma_lut_gamma_) > 0.004) {
+                uchar lut[256];
+                for (int i = 0; i < 256; ++i)
+                    lut[i] = cv::saturate_cast<uchar>(
+                        std::min(255.0, std::pow(i / 255.0, 1.0 / g) * 255.0));
+                gamma_lut_.create(1, 256, CV_8UC1);
+                std::memcpy(gamma_lut_.data, lut, sizeof(lut));
+                gamma_lut_gamma_ = g;
+            }
+            cv::LUT(planes_[0], gamma_lut_, planes_[0]);
         } else {
             gamma_smooth_ = 1.0;
+            gamma_lut_gamma_ = -1.0;
         }
 
-        cv::merge(planes, lab);
-        cv::Mat out2;
-        cv::cvtColor(lab, out2, cv::COLOR_Lab2BGR);
+        cv::merge(planes_, lab_);
+        cv::cvtColor(lab_, enhanced_, cv::COLOR_Lab2BGR);
 
         // 4) auto-desaturate in very low light — chroma noise reads much
         //    cleaner when nearly black; saturation scales with ambient luma.
         if (clahe_desat_.load() && luma_mean < 30.0) {
             const double s_factor = std::max(0.25, luma_mean / 30.0);
-            cv::Mat hsv;
-            cv::cvtColor(out2, hsv, cv::COLOR_BGR2HSV);
-            std::vector<cv::Mat> hsv_planes;
-            cv::split(hsv, hsv_planes);
-            cv::Mat s32;
-            hsv_planes[1].convertTo(s32, CV_32F);
-            s32 = cv::min(s32 * s_factor, 255.0);
-            s32.convertTo(hsv_planes[1], CV_8U);
-            cv::merge(hsv_planes, hsv);
-            cv::cvtColor(hsv, out2, cv::COLOR_HSV2BGR);
+            cv::cvtColor(enhanced_, hsv_work_, cv::COLOR_BGR2HSV);
+            cv::split(hsv_work_, hsv_planes_);
+            hsv_planes_[1].convertTo(s32_, CV_32F);
+            s32_ = cv::min(s32_ * s_factor, 255.0);
+            s32_.convertTo(hsv_planes_[1], CV_8U);
+            cv::merge(hsv_planes_, hsv_work_);
+            cv::cvtColor(hsv_work_, enhanced_, cv::COLOR_HSV2BGR);
         }
-        return out2;
+        // Hand out a private copy: the caller's frame is a shared capture
+        // buffer that must not be mutated.
+        return enhanced_.clone();
     } catch (...) {
         return frame;
     }
@@ -420,7 +441,9 @@ void DetectionWorker::updateClahe(double clip, int tile, bool denoise,
 
 std::optional<DetectionResult> DetectionWorker::getResult() {
     std::lock_guard<std::mutex> lock(result_mutex_);
-    auto out = result_;
+    // Move, don't copy: the GUI polls this 30-60x per second per camera and
+    // the box vectors were being deep-copied for nothing.
+    std::optional<DetectionResult> out = std::move(result_);
     result_.reset();
     return out;
 }

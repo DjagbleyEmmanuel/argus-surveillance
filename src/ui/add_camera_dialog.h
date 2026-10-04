@@ -5,6 +5,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QString>
 #include <QThread>
 
 #include <memory>
@@ -37,6 +38,51 @@ protected:
             emit finishedScan({});
         }
     }
+};
+
+// Background device open. CameraSource::open() can block for seconds on a dead
+// RTSP node, so it must not run on the GUI thread.
+//
+// This deliberately replaces a detached std::thread that emitted a signal
+// through `this`: closing the window mid-open meant the thread touched a
+// destroyed MainWindow. A QThread is owned, joined in closeEvent() and dies
+// with the window, so the failure mode is gone.
+class CameraOpenWorker : public QThread {
+    Q_OBJECT
+public:
+    CameraOpenWorker(QString cid, std::shared_ptr<core::CameraSource> camera,
+                     bool silent, QObject* parent = nullptr)
+        : QThread(parent), cid_(std::move(cid)), camera_(std::move(camera)),
+          silent_(silent) {}
+    ~CameraOpenWorker() override {
+        requestInterruption();
+        wait();
+    }
+
+    QString cameraId() const { return cid_; }
+
+signals:
+    void opened(QString cid, bool silent);
+    void failed(QString cid, bool silent);
+
+protected:
+    void run() override {
+        bool ok = false;
+        try {
+            ok = camera_->open();
+        } catch (...) {
+            ok = false;
+        }
+        // requestInterruption() is only honoured by the GUI side; emit anyway so
+        // a pending camera is either added or reported, never silently lost.
+        if (ok) emit opened(cid_, silent_);
+        else emit failed(cid_, silent_);
+    }
+
+private:
+    QString cid_;
+    std::shared_ptr<core::CameraSource> camera_;
+    bool silent_ = false;
 };
 
 // "Connect Surveillance Camera Feed" dialog.

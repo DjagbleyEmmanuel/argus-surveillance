@@ -16,6 +16,9 @@ DetachedCameraWindow::DetachedCameraWindow(CameraWidget* camera_widget,
     setWindowTitle(QString("Multi-Monitor Stream - %1")
                        .arg(QString::fromStdString(camera_widget_->camera()->name())));
     resize(800, 500);
+    // Small enough to park on half a screen, large enough that the card header
+    // still has room for a useful subset of its tool buttons.
+    setMinimumSize(340, 240);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);

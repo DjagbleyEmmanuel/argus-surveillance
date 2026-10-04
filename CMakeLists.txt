@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(argus VERSION 1.5.0 LANGUAGES CXX)
+project(argus VERSION 1.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +23,7 @@ qt_add_executable(argus
   src/resources.qrc
   src/core/camera.cpp
   src/core/v4l2_ctl.cpp
+  src/core/v4l2_probe.cpp
   src/core/audio.cpp
   src/core/detector.cpp
   src/core/object_detector.cpp
@@ -50,6 +51,17 @@ target_link_libraries(argus PRIVATE
 )
 
 target_include_directories(argus PRIVATE src)
+
+# Debian/Ubuntu packages must land in /usr, not CMake's /usr/local default:
+# /usr/local/bin is not on PATH in every desktop session (so the launcher would
+# fail) and it would shadow the packaged /usr/bin/argus.
+#
+# This MUST run before include(GNUInstallDirs), which caches the absolute
+# datadir from the prefix at include time -- otherwise ARGUS_ASSETS_DIR below
+# would keep pointing at /usr/local while the models install into /usr.
+if(CMAKE_INSTALL_PREFIX MATCHES "^/usr/local")
+  set(CMAKE_INSTALL_PREFIX "/usr" CACHE PATH "Install prefix" FORCE)
+endif()
 
 include(GNUInstallDirs)
 

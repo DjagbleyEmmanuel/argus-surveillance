@@ -66,12 +66,22 @@ public:
     void onLightModeChanged(int index);
     void onCameraOpened(QString cid, bool silent);
     void onCameraOpenFailed(QString cid, bool silent);
+    void forgetOpenWorker(const QString& cid);
 
 private:
     void setupUi();
+    void buildMenuBar();
+    void openFaceManager();
+    void showCameraDiagnostics();
+    void closeAllDetached();
     void detectCameras();  // async USB scan
     void loadSavedSettings();
+    void restoreCameras();
+    // Debounced: every control writes here, so the JSON is only touched once
+    // the user stops dragging instead of once per slider tick.
     void saveSettings();
+    void saveSettingsNow();
+    void scheduleSave();
 
     QWidget* buildControlPanel();
     QWidget* buildEventLogPanel();
@@ -94,10 +104,11 @@ private:
     void refreshYoloLabel();
     void addEventLog(const QString& text, const QString& color_hex);
 
-    // widgets (header)
+    // header
     QComboBox* theme_combo_ = nullptr;
     QComboBox* grid_combo_ = nullptr;
     QLabel* gpu_label_ = nullptr;
+    QList<QAction*> layout_actions_;
 
     // drawer
     QTabWidget* drawer_tabs_ = nullptr;
@@ -156,6 +167,13 @@ private:
 
     std::vector<core::UsbCamera> usb_cameras_;
     UsbScanWorker* usb_scan_thread_ = nullptr;
+    // Saved camera configs, replayed once the USB discovery scan is done.
+    std::vector<core::CameraConfig> pending_camera_cfgs_;
+    bool cameras_restored_ = false;
+    // Saved feeds that could not be opened at launch. Kept in the config so a
+    // camera that is merely unplugged/busy is not erased.
+    std::vector<core::CameraConfig> known_unavailable_;
+    bool settings_loaded_once_ = false;
 
     QMap<QString, std::shared_ptr<core::CameraSource>> cameras_;
     QMap<QString, std::shared_ptr<core::DetectionWorker>> workers_;
@@ -166,6 +184,15 @@ private:
     // cameras_ until the device is actually online so the GUI never blocks.
     QMap<QString, std::shared_ptr<core::CameraSource>> pending_cameras_;
     QMap<QString, core::CameraConfig> pending_cfgs_;
+    // Owned, joinable open threads. Replaced a detached std::thread that
+    // emitted through `this` and could outlive the window.
+    QList<CameraOpenWorker*> open_workers_;
+
+    QTimer* status_timer_ = nullptr;
+    QTimer* save_timer_ = nullptr;
+    // Cached recording-directory size; a directory walk per status refresh is
+    // wasted work at 1 Hz.
+    qint64 cached_media_bytes_ = -1;
 
     std::shared_ptr<core::ObjectDetector> object_detector_;
     std::shared_ptr<core::FaceRecognizer> face_recognizer_;
@@ -179,9 +206,17 @@ private:
     // event-log dedup
     struct EventStamp { QString text; qint64 when; };
     std::vector<EventStamp> recent_events_;
+    // Last recording flag seen per feed, so pollCamera() only touches the
+    // header button on an actual transition.
+    QMap<QString, bool> last_rec_state_;
 
     QWidget* grid_host_ = nullptr;
     QGridLayout* grid_layout_ = nullptr;
+    QLabel* grid_placeholder_ = nullptr;
+    // How many columns/rows of the grid layout currently carry stretch factors,
+    // so shrinking the layout can clear the leftovers.
+    int grid_cols_stretched_ = 0;
+    int grid_rows_stretched_ = 0;
 };
 
 }  // namespace ui

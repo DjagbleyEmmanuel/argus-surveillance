@@ -4,6 +4,9 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QStandardPaths>
+#include <QString>
+
+#include <algorithm>
 
 namespace core {
 
@@ -20,7 +23,11 @@ Settings SettingsStore::load() {
 
     QJsonParseError err;
     QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) return s;
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        qWarning("settings: %s is not valid JSON (%s); using defaults.",
+                 qPrintable(path), qPrintable(err.errorString()));
+        return s;
+    }
     QJsonObject root = doc.object();
 
     s.theme = root.value("theme").toString(s.theme.c_str()).toStdString();
@@ -87,10 +94,20 @@ Settings SettingsStore::load() {
         cfg.edf_value = c.value("edf_value").toInt(-1);
         s.cameras.push_back(std::move(cfg));
     }
+
+    s.sanitize();
     return s;
 }
 
-void SettingsStore::save(const Settings& s) {
+void SettingsStore::save(const Settings& s_in) {
+    // Serialise writers: the GUI fires saveSettings() from many controls and a
+    // half-written file used to be a real possibility.
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    Settings s = s_in;
+    s.sanitize();
+
     QJsonObject root;
     root.insert("theme", QString::fromStdString(s.theme));
     root.insert("grid_index", s.grid_index);
@@ -160,9 +177,21 @@ void SettingsStore::save(const Settings& s) {
     QString dir = QString::fromStdString(configPath());
     dir = dir.mid(0, dir.lastIndexOf('/'));
     QDir().mkpath(dir);
-    QFile f(QString::fromStdString(configPath()));
-    if (f.open(QIODevice::WriteOnly))
+
+    // Write-then-rename: a crash (or a full disk) mid-write used to leave a
+    // truncated settings.json, which silently wiped the whole configuration.
+    const QString path = QString::fromStdString(configPath());
+    const QString tmp = path + QStringLiteral(".tmp");
+    {
+        QFile f(tmp);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return;
         f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        f.flush();
+        f.close();
+    }
+    if (!QFile::rename(tmp, path))
+        QFile::remove(path), QFile::rename(tmp, path);
 }
 
 }  // namespace core

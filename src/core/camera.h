@@ -169,6 +169,11 @@ private:
     std::atomic<bool> edf_supported_{false};
     std::atomic<int> edf_value_{-1};
     std::atomic<int> edf_pref_{-1};
+    // Support-probe backoff (monotonic seconds + consecutive misses). Without
+    // it the per-camera UI timer would spawn a `v4l2-ctl` child every tick on
+    // every model that lacks the control.
+    std::atomic<double> edf_next_probe_{0.0};
+    std::atomic<int> edf_probe_misses_{0};
 
     std::unique_ptr<cv::VideoCapture> cap_;
     mutable std::mutex cap_mutex_;

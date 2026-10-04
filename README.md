@@ -12,9 +12,21 @@ Install the ready-made `.deb` from
 [Releases](https://github.com/DjagbleyEmmanuel/argus-surveillance/releases):
 
 ```bash
-sudo dpkg -i argus-1.3.0-Linux.deb
+sudo dpkg -i argus-1.6.0-Linux.deb
 argus
 ```
+
+Then check that your cameras are actually visible to the app:
+
+```bash
+argus --list-cameras
+```
+
+If a feed you expected is missing, the output tells you whether the node exists at
+all and whether it is a capture node or a companion metadata node. Optional
+helpers (`v4l2-ctl` for camera controls, `ffmpeg` for audio muxing,
+`pulseaudio-utils` for the mic monitor) are detected at runtime and simply
+disable the matching feature when absent.
 
 ## Class map (Python → C++)
 
@@ -22,18 +34,19 @@ argus
 |---|---|---|---|
 | `CameraType` / `CameraStatus` | `core/camera.h` `enum class` | — | USB/RTSP/HTTP, status machine |
 | `CameraSource` | `core/CameraSource` | capture thread | two-step `VideoCapture` open w/ timeouts; `usb_sys_name`/`usb_bus_path` identity; `detect_usb_cameras()` sequential v4l2-ctl probe; `resolve_usb_index()` stable re-connect |
-| `MotionDetector` | `core::MotionDetector` | worker main loop | MOG2 + morphological cleanup + contours |
+| — | `core/v4l2_probe.*` | — | native `VIDIOC_QUERYCAP`/`ENUM_FMT`/`ENUM_FRAMESIZES`; no subprocess, no v4l-utils dependency |
+| `MotionDetector` | `core::MotionDetector` | worker main loop | MOG2 + morphological cleanup + contours; `setThreshold()` is now actually applied |
 | `HumanDetector` | `core::HumanDetector` | HOG side-thread | HOG w/ cascade fallback |
-| `ObjectDetector` (YOLOv4) | `core::ObjectDetector` | YOLO side-thread | CUDA backend, tuning (conf/nms/input/dark_gate) |
-| `FaceRecognizer` | `core::FaceRecognizer` | face side-thread | LBPH + Haar, `recognize_faces()` |
+| `ObjectDetector` (YOLOv4) | `core::ObjectDetector` | YOLO side-thread | CUDA/OpenVINO/CPU backend, tuning (conf/nms/input/dark_gate) |
+| `FaceRecognizer` | `core::FaceRecognizer` | face side-thread | LBPH + Haar, `recognize_faces()`, deferred retrain |
 | `Recorder` | `core::Recorder` | writer thread | pre/post buffers, codec fallback avc1→H264→mp4v→MJPG |
 | `DetectionWorker` | `core::DetectionWorker` | main + 3 side | `QThread`-less plain `std::thread` pipeline |
 | `DetectionResult` | `core::DetectionResult` | — | plain struct, moved (no per-frame copy) |
-| `Settings` | `core::Settings` | — | JSON at `~/.config/argus/settings.json`, deep-merge |
+| `Settings` | `core::Settings` | — | JSON at `~/.config/argus/settings.json`, deep-merge, atomic write |
 | `CameraWidget` | `ui::CameraWidget` | GUI | `updateFrame()`, lighting/Night/scanlines/HUD, QSG-friendly paint |
 | `AddCameraDialog` | `ui::AddCameraDialog` | GUI | exclude active indices, background `QThread` USB scan |
 | `DetachedCameraWindow` | `ui::DetachedCameraWindow` | GUI | independent top-level window (never minimizes w/ main) |
-| `MainWindow` | `ui::MainWindow` | GUI | owns cameras/workers/widgets, control panel, grid |
+| `MainWindow` | `ui::MainWindow` | GUI | owns cameras/workers/widgets, control panel, grid, menu bar |
 | `Theme` | `ui::Theme` | GUI | 5 themes (Cyberpunk Neon / Matrix Emerald / Obsidian OLED / Deep Space Purple / Stealth Red Alert), QSS builder |
 | `RecordingsDialog` | `ui::RecordingsDialog` | GUI | tabs clips/snapshots, storage summary, delete/change-folder/open-folder |
 | `MediaPlayerDialog` | `ui::MediaPlayerDialog` | GUI | QMediaPlayer/QVideoWidget playback + image viewer |
@@ -42,13 +55,46 @@ argus
 
 ## UI/UX surface
 
+- **Menu bar**: Cameras (Add `Ctrl+A`, Re-scan `F5`, Stop & Clear), View (Layout 1/2/3
+  `Ctrl+1..3`, drawer `F6`, spotlight `F11`), Media (Gallery `Ctrl+G`, Face DB `Ctrl+F`),
+  Help (About, Camera Diagnostics).
 - **Header**: theme selector, grid layout (1/4/9/16), recordings gallery, add camera, face DB, about.
-- **Per-camera card**: snapshot, night vision, freeze, record, HUD, object labels, CRT scanlines, zoom, popout, spotlight, settings, remove.
-- **Collapsible per-camera settings**: resolution / FPS / pixel-format combos.
+- **Per-camera card**: snapshot, night vision, freeze, record, HUD, object labels, CRT scanlines, zoom, popout, spotlight, live mic, settings, remove.
+- **Collapsible per-camera settings**: resolution / FPS / pixel-format combos, driven by the
+  device's *real* supported formats.
 - **CONTROLS tab**: YOLO tuning (confidence/NMS/input/min-size/dark gate + custom weights), HUD toggles, lighting panel, master record/pause, motion sensitivity, poll rate, camera list.
 - **ALERT LOG tab**: deduplicated (3 s) event stream.
+- **Grid layout**: the chosen layout reserves *all* of its columns, so a single
+  feed is a normal camera-shaped tile at one side with the remaining slots left
+  empty, instead of stretching across the whole pane. Each tile derives its
+  height from its width (4:3) so the feed fills the tile without distortion or
+  letterboxing; full grids still compress to fit. `Ctrl+1` is full-bleed.
 - **Spotlight mode**: full-bleed focus camera + floating drawer handle.
-- **VideoCanvas**: aspect-fit draw, lighting (convertScaleAbs / HSV / LUT), CLAHE night vision, tactical HUD boxes, object labels, CRT scanlines, eased zoom/pan, snapshot watermark.
+- **VideoCanvas**: aspect-fit draw, cached resize+lighting (aspect-preserving), lighting (convertScaleAbs / HSV / LUT), CLAHE night vision, tactical HUD boxes and labels drawn as vector overlays, CRT scanlines, eased zoom/pan, snapshot watermark, and a `NO SIGNAL` banner when the feed dies.
+- **Camera Diagnostics** (Help menu): lists every `/dev/videoN` with its capability flags,
+  driver/bus/by-path identity, live format and every supported format + frame size.
+
+## Camera detection
+
+Discovery no longer shells out to `v4l2-ctl`:
+
+- `v4l2probe::captureNodes()` walks `/sys/class/video4linux` and keeps only nodes whose
+  `device_caps` include `V4L2_CAP_VIDEO_CAPTURE`. The previous test was a substring match on the
+  *card name* ("ir", "metadata"), which both hid real cameras and relied on
+  `/dev/v4l/by-path` index naming.
+- `enumerateFormats()` returns the device's real formats **and** frame sizes in ~50 µs,
+  replacing an 8 s `v4l2-ctl --list-formats-ext` subprocess that ran on the GUI thread.
+- `detectUsbCameras()` still stream-probes sequentially (USB controllers cannot take two
+  streams), but degrades gracefully when `v4l2-ctl` is not installed instead of reporting
+  "no cameras", and labels nodes another process is holding as `[in use]`.
+- Startup sequences discovery *before* restoring saved feeds: the two used to race for the
+  same single-owner V4L2 node, and the restore lost.
+- A camera that cannot be opened at launch is kept in `settings.json` (it used to be erased).
+- `--list-cameras` prints the whole picture and exits.
+
+```bash
+argus --list-cameras
+```
 
 ## Threading model (must stay identical to Python)
 
@@ -57,22 +103,25 @@ argus
  CameraSource.read  │   MainWindow (owns all)                                  │
  (dedicated capture │    ├─ CameraWidget.updateFrame(result)  ← poll timer      │
   thread, pushes    │    ├─ grid/detached windows render                        │
-  latest frame)     └───────────────────────────────────────────────────────────┘
-        │  (cv::Mat shared_ptr, no deep copy)
-        ▼
- DetectionWorker  (std::thread per camera)
-   ├─ main loop: read_latest → motion (MOG2) → health → pack DetectionResult → queue(2)
+  latest frame)     │    ├─ status bar + camera list ← 1 Hz health timer        │
+        │           │    └─ settings writer        ← 400 ms debounce           │
+        │  (cv::Mat shared_ptr, no deep copy)                                 │
+        ▼                                                                   │
+ DetectionWorker  (std::thread per camera)                                  │
+   ├─ main loop: read_latest → motion (MOG2) → health → pack DetectionResult → queue(1)
    ├─ hog thread   (skips every 15 frames)
    ├─ yolo thread  (skips every 20 frames, CUDA)
    └─ face thread  (skips every 8 frames)
         │  (mutex-protected latest-boxes + frame handoff)
         ▼
- Recorder (std::thread)  ← pre-buffer, event-triggered H.264 clip
+ Recorder (std::thread, sole owner of the VideoWriter handle)
+        OPEN(pre-roll frames) → WRITE… → CLOSE(mux) command queue
 ```
 
 Key invariants preserved from the Python build:
 - **V4L2 probing is sequential** and only from a worker thread (never blocks the GUI).
-- **Two-step camera open** (`VideoCapture` then set open/read timeouts *before* `open()`).
+- **Two-step camera open** (`VideoCapture` then set open/read timeouts *before* `open()`),
+  including for RTSP/HTTP where OpenCV's defaults are effectively unbounded.
 - **Stable USB identity** via sysfs `name` + `/dev/v4l/by-path` so index changes don't break restores.
 - **No re-add of a live camera** — a single capture handle per device on this OpenCV build.
 - **Detached windows are parentless** `Qt::Window` so they survive main-window minimize.
@@ -90,30 +139,36 @@ Run from a directory containing `assets/models/` (yolov4.cfg/.weights, cascades)
 ## Status
 
 - [x] Workspace + CMake + class map
-- [x] core: camera (V4L2 probe, identity, two-step open, reconnects)
-- [x] core: detector (Motion / Human / Problem)
-- [x] core: object_detector (YOLOv4 CUDA + stability filter)
-- [x] core: face_recognizer (LBPH + Haar) / recorder (event clips)
-- [x] core: detection_worker (4-thread pipeline) / settings (JSON)
-- [x] ui: widget / add-camera dialog / detached window / main window
+- [x] core: camera (V4L2 probe, identity, two-step open, reconnects, network timeouts)
+- [x] core: native V4L2 introspection (capabilities, formats, frame sizes)
+- [x] core: detector (Motion / Human / Problem) with a working sensitivity threshold
+- [x] core: object_detector (CUDA/OpenVINO/CPU + stability filter, race-free model swap)
+- [x] core: face_recognizer (LBPH + Haar, deferred retrain) / recorder (event clips, drained on exit)
+- [x] core: detection_worker (4-thread pipeline) / settings (JSON, atomic + sanitised)
+- [x] ui: widget / add-camera dialog / detached window / main window / menu bar
 - [x] ui: theme engine (5 themes), recordings / media player / face manager / about dialogs
 - [x] ui: spotlight mode, per-camera settings panel, event log, YOLO tuning, lighting panel
-- [x] Compiles (Qt6 6.4.2 + OpenCV 4.6) + smoke test + USB identity verified
+- [x] Compiles warning-free (Qt6 6.4.2 + OpenCV 4.6) + smoke test + USB identity verified
+- [x] Debian package (`argus-1.6.0-Linux.deb`) builds and resolves its bundled models
 
 ## Verification notes (this machine)
 
-- `cmake --build` clean; binary is **532 KB** (vs 1.4 GB PyInstaller bundle).
+- `cmake --build` clean with zero warnings; binary stays ~0.5 MB (vs 1.4 GB PyInstaller bundle).
 - Offscreen launch restores saved cameras from `~/.config/argus/settings.json`
-  (same path/format as the Python app) and exits cleanly.
-- `detectUsbCameras()` returns real sysfs names (`Integrated_Webcam_1.3M`, etc.)
-  via sequential v4l2-ctl probes; `resolveUsbIndex()` maps a saved physical
-  identity back to the current `/dev/videoN`.
+  (same path/format as the Python app) and exits cleanly on SIGINT/SIGTERM.
+- `--list-cameras` reports capture vs metadata nodes from `device_caps`, with the live format
+  and every supported frame size.
+- `resolveUsbIndex()` maps a saved physical identity back to the current `/dev/videoN`
+  (verified: a saved index 0 reappeared as `/dev/video4` after re-plugging).
 - FaceRecognizer cascade / LBPH compile against system `opencv_face`.
+- `--selftest-sliders` drives all four YOLO tuning sliders through their range.
+- `--selftest-canvas` waits for a live frame, then exercises zoom + wheel-zoom + night toggle.
 
 ## Live run (this machine)
 
-- Launch: `setsid nohup ./argus > /tmp/argus_run.log 2>&1 &` from `/tmp/surv_cpp_build`.
-- 3 USB cameras (`/dev/video0/2/4`) restore from saved settings with stable sysfs identity; all stream simultaneously.
-- Settings persist on every change to `~/.config/argus/settings.json` (theme, grid_index, poll_rate, modules, yolo, visuals, lighting, cameras incl. per-camera fps/resolution/usb identity).
-- Regression self-test: `./argus -platform offscreen --selftest-sliders` drives all four
-  YOLO tuning sliders through their range and exits 0 on success.
+- Launch: `setsid nohup ./argus > /tmp/argus_run.log 2>&1 &` from the build dir.
+- Multiple USB cameras restore from saved settings with stable sysfs identity and stream
+  simultaneously.
+- Settings persist on every change to `~/.config/argus/settings.json` (debounced 400 ms,
+  written atomically).
+

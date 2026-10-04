@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 
 namespace core {
 
@@ -25,14 +26,18 @@ void MotionDetector::detect(const cv::Mat& frame) {
     cv::Mat proc_frame = frame;
     if (w > process_width_) {
         scale = static_cast<double>(process_width_) / w;
-        int small_h = static_cast<int>(h * scale);
-        cv::resize(frame, proc_frame, cv::Size(process_width_, small_h), 0, 0, cv::INTER_NEAREST);
+        // Extreme aspect ratios round to 0 and make cv::resize throw.
+        const int small_h = std::max(1, static_cast<int>(h * scale));
+        cv::resize(frame, proc_frame, cv::Size(process_width_, small_h), 0, 0,
+                   cv::INTER_AREA);
         inv_scale = 1.0 / scale;
     }
 
     cv::Mat gray;
     cv::cvtColor(proc_frame, gray, cv::COLOR_BGR2GRAY);
-    cv::GaussianBlur(gray, gray, cv::Size(15, 15), 0);
+    // INTER_AREA above is a proper box filter; the blur that used to paper over
+    // INTER_NEAREST blockiness is now unnecessary, so keep it light.
+    cv::GaussianBlur(gray, gray, cv::Size(5, 5), 0);
 
     cv::Mat fg_mask;
     bg_subtractor_->apply(gray, fg_mask);
@@ -44,10 +49,18 @@ void MotionDetector::detect(const cv::Mat& frame) {
     cv::morphologyEx(fg_mask, fg_mask, cv::MORPH_CLOSE, kernel_);
     cv::dilate(fg_mask, fg_mask, kernel_, cv::Point(-1, -1), 2);
 
+    // The GUI "Motion Sensitivity" slider, expressed as a foreground pixel
+    // count at the processing resolution. It used to be plumbed all the way
+    // into the detector and then ignored, so dragging it silently did nothing.
+    // Gate on it before the (comparatively costly) contour extraction.
+    const double inv_scale_sq = inv_scale * inv_scale;
+    const double scaled_threshold = threshold_ / inv_scale_sq;
+    if (cv::countNonZero(fg_mask) < scaled_threshold) return;
+
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(fg_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
-    double scaled_min_area = min_area_ * (1.0 / (inv_scale * inv_scale));
+    double scaled_min_area = min_area_ * (1.0 / inv_scale_sq);
     double now = std::chrono::duration<double>(
                      std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -83,23 +96,32 @@ void MotionDetector::detect(const cv::Mat& frame) {
 void MotionDetector::drawTacticalBox(cv::Mat& frame, int x, int y, int w, int h,
                                      const cv::Scalar& color, const std::string& label,
                                      float conf) {
-    if (w <= 0 || h <= 0) return;
+    if (frame.empty() || w <= 0 || h <= 0) return;
+
+    // Clip to the frame: YOLO/Haar boxes routinely overhang by a pixel or two.
+    const int x0 = std::max(0, std::min(x, frame.cols - 1));
+    const int y0 = std::max(0, std::min(y, frame.rows - 1));
+    const int x1 = std::max(x0, std::min(x + w, frame.cols));
+    const int y1 = std::max(y0, std::min(y + h, frame.rows));
+    w = x1 - x0;
+    h = y1 - y0;
+    if (w <= 1 || h <= 1) return;
 
     int line_len = std::min(18, std::max(1, w / 4));
     line_len = std::min(line_len, std::max(1, h / 4));
     const int thickness = 2;
 
-    cv::line(frame, {x, y}, {x + line_len, y}, color, thickness);
-    cv::line(frame, {x, y}, {x, y + line_len}, color, thickness);
-    cv::line(frame, {x + w, y}, {x + w - line_len, y}, color, thickness);
-    cv::line(frame, {x + w, y}, {x + w, y + line_len}, color, thickness);
-    cv::line(frame, {x, y + h}, {x + line_len, y + h}, color, thickness);
-    cv::line(frame, {x, y + h}, {x, y + h - line_len}, color, thickness);
-    cv::line(frame, {x + w, y + h}, {x + w - line_len, y + h}, color, thickness);
-    cv::line(frame, {x + w, y + h}, {x + w, y + h - line_len}, color, thickness);
+    cv::line(frame, {x0, y0}, {x0 + line_len, y0}, color, thickness);
+    cv::line(frame, {x0, y0}, {x0, y0 + line_len}, color, thickness);
+    cv::line(frame, {x1, y0}, {x1 - line_len, y0}, color, thickness);
+    cv::line(frame, {x1, y0}, {x1, y0 + line_len}, color, thickness);
+    cv::line(frame, {x0, y1}, {x0 + line_len, y1}, color, thickness);
+    cv::line(frame, {x0, y1}, {x0, y1 - line_len}, color, thickness);
+    cv::line(frame, {x1, y1}, {x1 - line_len, y1}, color, thickness);
+    cv::line(frame, {x1, y1}, {x1, y1 - line_len}, color, thickness);
 
     // center crosshair
-    int cx = x + w / 2, cy = y + h / 2;
+    int cx = x0 + w / 2, cy = y0 + h / 2;
     cv::line(frame, {cx - 4, cy}, {cx + 4, cy}, color, 1);
     cv::line(frame, {cx, cy - 4}, {cx, cy + 4}, color, 1);
 
@@ -117,11 +139,31 @@ void MotionDetector::drawTacticalBox(cv::Mat& frame, int x, int y, int w, int h,
     cv::Size text_size = cv::getTextSize(tag, cv::FONT_HERSHEY_SIMPLEX, 0.4, 1, &baseline);
     int th = text_size.height, tw = text_size.width;
 
-    cv::Mat overlay = frame.clone();
-    cv::rectangle(overlay, {x, y - th - 6}, {x + tw + 8, y}, cv::Scalar(10, 10, 20), cv::FILLED);
-    cv::addWeighted(overlay, 0.6, frame, 0.4, 0, frame);
-    cv::rectangle(frame, {x, y - th - 6}, {x + tw + 8, y}, color, 1);
-    cv::putText(frame, tag, {x + 4, y - 4}, cv::FONT_HERSHEY_SIMPLEX, 0.4, color, 1);
+    // Keep the chip inside the frame (boxes near the top/bottom edges used to
+    // draw off-canvas and disappear).
+    const int pad = 8, chip_h = th + 6;
+    int chip_y1 = y0 - 2;
+    int chip_y0 = chip_y1 - chip_h;
+    if (chip_y0 < 0) {
+        chip_y0 = y0;
+        chip_y1 = std::min(frame.rows, chip_y0 + chip_h);
+    }
+    const int chip_x0 = x0;
+    const int chip_x1 = std::min(frame.cols, chip_x0 + tw + pad);
+
+    // Blend only the chip rectangle. Cloning the whole frame per box made the
+    // overlay cost O(boxes x frameSize) on every repaint.
+    const cv::Rect chip(chip_x0, chip_y0, chip_x1 - chip_x0, chip_y1 - chip_y0);
+    if (chip.width > 0 && chip.height > 0) {
+        cv::Mat roi = frame(chip);
+        cv::Mat shaded = roi.clone();
+        cv::rectangle(shaded, {0, 0}, {roi.cols, roi.rows}, cv::Scalar(10, 10, 20),
+                      cv::FILLED);
+        cv::addWeighted(shaded, 0.6, roi, 0.4, 0, roi);
+    }
+    cv::rectangle(frame, {chip_x0, chip_y0}, {chip_x1, chip_y1}, color, 1);
+    cv::putText(frame, tag, {chip_x0 + 4, chip_y1 - 4}, cv::FONT_HERSHEY_SIMPLEX, 0.4,
+                color, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -148,8 +190,9 @@ void HumanDetector::detect(const cv::Mat& frame) {
     cv::Mat small = frame;
     if (w > target_width_) {
         scale_x = static_cast<double>(w) / target_width_;
-        int target_h = static_cast<int>(h / scale_x);
-        cv::resize(frame, small, cv::Size(target_width_, target_h), 0, 0, cv::INTER_NEAREST);
+        // Guard: an extreme aspect ratio rounds to 0, which makes cv::resize throw.
+        const int target_h = std::max(1, static_cast<int>(h / scale_x));
+        cv::resize(frame, small, cv::Size(target_width_, target_h), 0, 0, cv::INTER_AREA);
         scale_y = static_cast<double>(h) / target_h;
     }
 

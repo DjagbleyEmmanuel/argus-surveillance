@@ -114,8 +114,20 @@ private:
     std::atomic<bool> clahe_gamma_{true};
     std::atomic<bool> clahe_desat_{true};
     std::atomic<bool> clahe_dirty_{true};
-    cv::Ptr<cv::CLAHE> clahe_;  // main-loop thread only
-    double gamma_smooth_ = 1.0;  // main-loop thread only
+    // Scratch buffers for the night-enhance stage (main-loop thread only).
+    // Reused across frames: the previous version allocated a fresh medianBlur,
+    // Lab, HSV and 256-entry LUT Mat per frame.
+    cv::Ptr<cv::CLAHE> clahe_;
+    cv::Mat luma_probe_;
+    cv::Mat lab_;
+    cv::Mat hsv_work_;
+    cv::Mat enhanced_;
+    cv::Mat s32_;
+    std::vector<cv::Mat> planes_;
+    std::vector<cv::Mat> hsv_planes_;
+    cv::Mat gamma_lut_;
+    double gamma_lut_gamma_ = -1.0;
+    double gamma_smooth_ = 1.0;
 
     // results ring (max 2)
     std::mutex result_mutex_;
@@ -127,7 +139,6 @@ private:
     // shared detectors
     std::unique_ptr<MotionDetector> motion_detector_;
     std::unique_ptr<ProblemDetector> problem_detector_;
-    std::unique_ptr<HumanDetector> human_detector_;
     std::unique_ptr<Recorder> recorder_;
     std::shared_ptr<FaceRecognizer> face_recognizer_;
     std::shared_ptr<ObjectDetector> object_detector_;

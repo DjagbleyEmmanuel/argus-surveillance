@@ -15,6 +15,7 @@ namespace core {
 FaceRecognizer::FaceRecognizer(std::string faces_dir) : faces_dir_(std::move(faces_dir)) {
     QDir().mkpath(QString::fromStdString(faces_dir_));
     initCascade();
+    std::lock_guard<std::mutex> lock(model_lock_);
     buildRecognizer();
 }
 
@@ -34,17 +35,22 @@ void FaceRecognizer::initCascade() {
     } catch (...) {}
 }
 
+// Caller must hold model_lock_.
 void FaceRecognizer::buildRecognizer() {
     label_map_.clear();
     name_map_.clear();
     next_label_ = 0;
     trained_ = false;
+    retrain_pending_ = false;
 
     recognizer_ = cv::face::LBPHFaceRecognizer::create(1, 8, 8, 8);
     if (recognizer_.empty()) return;
 
     std::vector<cv::Mat> images;
     std::vector<int> labels;
+    // Pre-size: avoids ~N reallocations of the image vector while loading.
+    images.reserve(256);
+    labels.reserve(256);
 
     QDir base(QString::fromStdString(faces_dir_));
     for (const QFileInfo& person : base.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
@@ -63,7 +69,7 @@ void FaceRecognizer::buildRecognizer() {
             if (img.empty()) continue;
             cv::resize(img, img, cv::Size(100, 100));
             cv::equalizeHist(img, img);
-            images.push_back(img);
+            images.push_back(std::move(img));
             labels.push_back(lbl);
         }
     }
@@ -76,16 +82,46 @@ void FaceRecognizer::buildRecognizer() {
     }
 }
 
+void FaceRecognizer::deferRetrain(bool defer) {
+    std::lock_guard<std::mutex> lock(model_lock_);
+    retrain_deferred_ = defer;
+    if (!defer && retrain_pending_) {
+        buildRecognizer();
+        retrain_deferred_ = false;
+    }
+}
+
+void FaceRecognizer::retrainNow() {
+    std::lock_guard<std::mutex> lock(model_lock_);
+    buildRecognizer();
+    retrain_deferred_ = false;
+}
+
+// Retrain unless the caller batched the work (auto-capture).
+void FaceRecognizer::maybeRetrain() {
+    std::lock_guard<std::mutex> lock(model_lock_);
+    if (retrain_deferred_) {
+        retrain_pending_ = true;
+        return;
+    }
+    buildRecognizer();
+}
+
 std::vector<DetectedObject> FaceRecognizer::recognizeFaces(const cv::Mat& frame, int target_width) {
-    if (frame.empty() || face_cascade_.empty()) return {};
+    if (frame.empty()) return {};
+    {
+        std::lock_guard<std::mutex> lock(cascade_lock_);
+        if (face_cascade_.empty()) return {};
+    }
 
     int h = frame.rows, w = frame.cols;
     double scale_x = 1.0, scale_y = 1.0;
     cv::Mat small = frame;
     if (w > target_width) {
         scale_x = static_cast<double>(w) / target_width;
-        int target_h = static_cast<int>(h / scale_x);
-        cv::resize(frame, small, cv::Size(target_width, target_h), 0, 0, cv::INTER_NEAREST);
+        // Guard: extreme aspect ratios round to 0 and make cv::resize throw.
+        const int target_h = std::max(1, static_cast<int>(h / scale_x));
+        cv::resize(frame, small, cv::Size(target_width, target_h), 0, 0, cv::INTER_AREA);
         scale_y = static_cast<double>(h) / target_h;
     }
 
@@ -105,6 +141,9 @@ std::vector<DetectedObject> FaceRecognizer::recognizeFaces(const cv::Mat& frame,
     std::vector<DetectedObject> results;
     for (size_t idx = 0; idx < rects.size(); ++idx) {
         cv::Rect r = rects[idx];
+        // Haar can report a box that touches (or overhangs) the ROI bounds.
+        r &= cv::Rect(0, 0, gray.cols, gray.rows);
+        if (r.width < 8 || r.height < 8) continue;
         cv::Mat crop = gray(r).clone();
         cv::resize(crop, crop, cv::Size(100, 100));
         cv::equalizeHist(crop, crop);
@@ -118,6 +157,9 @@ std::vector<DetectedObject> FaceRecognizer::recognizeFaces(const cv::Mat& frame,
         cv::Scalar color;
         float conf;
 
+        // One lock covers the model pointer and the label map: enrollment can
+        // swap both out from under us mid-frame otherwise.
+        std::lock_guard<std::mutex> mlock(model_lock_);
         if (trained_ && !recognizer_.empty()) {
             try {
                 int lbl = -1;
@@ -174,22 +216,30 @@ bool FaceRecognizer::enrollFace(const std::string& name, const cv::Mat& face_bgr
     std::string filepath = faces_dir_ + "/" + clean + "/" + clean + "_" +
                            std::to_string(count + 1) + "_" + std::to_string(now) + ".png";
     if (!cv::imwrite(filepath, gray)) return false;
-    buildRecognizer();
+    maybeRetrain();
     return true;
 }
 
 bool FaceRecognizer::enrollFromFrame(const std::string& name, const cv::Mat& frame_bgr,
                                      std::string& message) {
-    cv::Mat frame = frame_bgr.clone();
-    if (face_cascade_.empty()) {
-        bool ok = enrollFace(name, frame);
+    if (frame_bgr.empty()) {
+        message = "Enrollment failed.";
+        return false;
+    }
+    bool cascade_ready;
+    {
+        std::lock_guard<std::mutex> lock(cascade_lock_);
+        cascade_ready = !face_cascade_.empty();
+    }
+    if (!cascade_ready) {
+        bool ok = enrollFace(name, frame_bgr);
         message = ok ? "Enrolled (no cascade — used full frame)."
                      : "Enrollment failed.";
         return ok;
     }
 
     cv::Mat gray, eq;
-    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(frame_bgr, gray, cv::COLOR_BGR2GRAY);
     cv::equalizeHist(gray, eq);
 
     std::vector<cv::Rect> rects;
@@ -198,7 +248,7 @@ bool FaceRecognizer::enrollFromFrame(const std::string& name, const cv::Mat& fra
         face_cascade_.detectMultiScale(eq, rects, 1.2, 5, cv::CASCADE_SCALE_IMAGE,
                                        cv::Size(60, 60));
     } catch (...) {
-        bool ok = enrollFace(name, frame);
+        bool ok = enrollFace(name, frame_bgr);
         message = ok ? "Face detect failed — full frame saved instead."
                      : "Enrollment failed.";
         return ok;
@@ -214,8 +264,14 @@ bool FaceRecognizer::enrollFromFrame(const std::string& name, const cv::Mat& fra
     cv::Rect largest = rects[0];
     for (const auto& r : rects)
         if (r.width * r.height > largest.width * largest.height) largest = r;
-    cv::Mat crop = frame_bgr(largest);
-    bool ok = enrollFace(name, crop);
+    largest &= cv::Rect(0, 0, frame_bgr.cols, frame_bgr.rows);
+    if (largest.width < 8 || largest.height < 8) {
+        bool ok = enrollFace(name, frame_bgr);
+        message = ok ? "Face region too small — full frame saved."
+                     : "Enrollment failed.";
+        return ok;
+    }
+    bool ok = enrollFace(name, frame_bgr(largest));
     message = ok ? "Face enrolled successfully for '" + name + "'!"
                  : "Enrollment failed.";
     return ok;
@@ -227,7 +283,7 @@ bool FaceRecognizer::deletePerson(const std::string& name) {
     QDir person_dir(QString::fromStdString(faces_dir_ + "/" + clean));
     if (person_dir.exists()) {
         if (!person_dir.removeRecursively()) return false;
-        buildRecognizer();
+        maybeRetrain();
         return true;
     }
     return false;

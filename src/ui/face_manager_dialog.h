@@ -53,6 +53,12 @@ private:
     QLabel* status_lbl_ = nullptr;
     QListWidget* face_list_ = nullptr;
     QTimer* capture_timer_ = nullptr;
+    QTimer* preview_timer_ = nullptr;
+    cv::Mat rgb_;
+
+protected:
+    void accept() override;
+    void reject() override;
 };
 
 }  // namespace ui

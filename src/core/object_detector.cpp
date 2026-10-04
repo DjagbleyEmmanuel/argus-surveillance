@@ -46,8 +46,15 @@ ObjectDetector::ObjectDetector(std::string models_dir, float conf_threshold,
 bool ObjectDetector::loadModel(const std::string& cfg_path,
                                const std::string& weights_path,
                                const std::string& names_path) {
-    releaseNet();
+    // The whole swap runs under infer_lock_. loadModel() is called from the GUI
+    // thread (custom weights / "Reset Bundled") while worker threads may be
+    // mid-detect(); mutating net_/output_layers_/enabled_ outside the lock was
+    // a data race that could crash or silently disable detection.
+    std::lock_guard<std::mutex> lock(infer_lock_);
+
     enabled_ = false;
+    net_ = cv::dnn::Net();  // drops references; OpenCV frees GPU buffers
+    stable_.clear();
     is_bundled_ = cfg_path.empty() && weights_path.empty() && names_path.empty();
 
     std::string cfg = cfg_path.empty() ? models_dir_ + "/yolov4-tiny.cfg" : cfg_path;
@@ -63,14 +70,15 @@ bool ObjectDetector::loadModel(const std::string& cfg_path,
     }
 
     // class names
-    classes_.clear();
+    std::vector<std::string> classes;
     {
         std::ifstream f(names);
         std::string line;
         while (std::getline(f, line)) {
-            if (!line.empty()) classes_.push_back(line);
+            if (!line.empty()) classes.push_back(line);
         }
     }
+    classes_ = std::move(classes);
 
     try {
         net_ = cv::dnn::readNetFromDarknet(cfg, weights);
@@ -88,38 +96,58 @@ bool ObjectDetector::loadModel(const std::string& cfg_path,
         }
         if (output_layers_.empty()) return false;
 
-        // CUDA -> OpenVINO -> CPU
+        // CUDA -> OpenVINO -> CPU (each verified with a tiny forward pass)
         bool backend_set = false;
         int cuda_count = 0;
         try { cuda_count = cv::cuda::getCudaEnabledDeviceCount(); } catch (...) { cuda_count = 0; }
 
+        struct Candidate {
+            int backend;
+            int target;
+            const char* label;
+        };
+        std::vector<Candidate> candidates;
         if (cuda_count > 0) {
+            candidates.push_back({cv::dnn::DNN_BACKEND_CUDA, cv::dnn::DNN_TARGET_CUDA,
+                                  "CUDA GPU"});
+        }
+#if CV_VERSION_MAJOR > 4 || CV_VERSION_MINOR >= 7
+        try {
+            // DNN_TARGET_OPENVINO throws on builds without OpenVINO support.
+            net_.setPreferableBackend(cv::dnn::DNN_BACKEND_INFERENCE_ENGINE);
+            net_.setPreferableTarget(cv::dnn::DNN_TARGET_OPENVINO);
+            if (verifyBackendLocked()) {
+                backend_name_ = "OpenVINO";
+                backend_set = true;
+            }
+        } catch (...) {}
+#endif
+        if (!backend_set)
+            candidates.push_back({cv::dnn::DNN_BACKEND_OPENCV, cv::dnn::DNN_TARGET_CPU,
+                                  "CPU"});
+
+        for (const auto& c : candidates) {
+            if (backend_set) break;
             try {
-                net_.setPreferableBackend(cv::dnn::DNN_BACKEND_CUDA);
-                net_.setPreferableTarget(cv::dnn::DNN_TARGET_CUDA);
-                if (verifyBackend()) {
-                    backend_name_ = "CUDA GPU";
+                net_.setPreferableBackend(c.backend);
+                net_.setPreferableTarget(c.target);
+                if (verifyBackendLocked()) {
+                    backend_name_ = c.label;
                     backend_set = true;
                 }
             } catch (...) {}
         }
         if (!backend_set) {
-            try {
-                net_.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
-                net_.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
-                if (verifyBackend()) {
-                    backend_name_ = "CPU";
-                    backend_set = true;
-                }
-            } catch (...) {}
+            net_ = cv::dnn::Net();
+            return false;
         }
-        if (!backend_set) return false;
 
         enabled_ = true;
         qInfo("YOLO model loaded: %s (%s)", model_name_.c_str(), backend_name_.c_str());
         return true;
     } catch (...) {
         net_ = cv::dnn::Net();
+        enabled_ = false;
         return false;
     }
 }
@@ -131,14 +159,14 @@ void ObjectDetector::releaseNet() {
     stable_.clear();
 }
 
-bool ObjectDetector::verifyBackend() {
+// Tiny forward pass to prove the backend/target pair actually works. Callers
+// must hold infer_lock_.
+bool ObjectDetector::verifyBackendLocked() {
+    if (output_layers_.empty()) return false;
     try {
-        cv::Mat probe(1, 3, CV_32F, cv::Scalar(0));
-        cv::Mat input(1, 3 * input_size_ * input_size_, CV_32F, cv::Scalar(0));
-        // use 64x64 like Python to keep the probe cheap
+        // 64x64 keeps the probe cheap while staying a legal YOLO input size.
         cv::Mat blob(1, 3 * 64 * 64, CV_32F, cv::Scalar(0));
         blob = blob.reshape(1, {1, 3, 64, 64});
-        std::lock_guard<std::mutex> lock(infer_lock_);
         net_.setInput(blob);
         std::vector<cv::Mat> outs;
         net_.forward(outs, output_layers_[0]);
@@ -149,15 +177,31 @@ bool ObjectDetector::verifyBackend() {
 }
 
 std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
-    if (!isEnabled() || frame.empty()) return {};
+    if (frame.empty()) return {};
+    std::vector<std::string> classes;
+    {
+        std::lock_guard<std::mutex> lock(infer_lock_);
+        if (!enabled_ || net_.empty() || output_layers_.empty()) return {};
+        classes = classes_;  // snapshot: loadModel() may swap them mid-detect
+    }
 
     const int h = frame.rows, w = frame.cols;
 
-    // skip very dark frames (anti-hallucination)
+    // Skip very dark frames (anti-hallucination). Measured on a thumbnail: the
+    // mean is what matters, so a 64 px probe is indistinguishable from the
+    // full-resolution mean and roughly 100x cheaper.
     try {
         cv::Mat gray_small;
-        cv::cvtColor(frame, gray_small, cv::COLOR_BGR2GRAY);
-        if (cv::mean(gray_small)[0] < dark_gate_) return {};
+        const int probe_w = 64;
+        if (w > probe_w) {
+            const int probe_h = std::max(1, h * probe_w / w);
+            cv::resize(frame, gray_small, cv::Size(probe_w, probe_h), 0, 0,
+                       cv::INTER_AREA);
+        } else {
+            gray_small = frame;
+        }
+        cv::cvtColor(gray_small, gray_small, cv::COLOR_BGR2GRAY);
+        if (cv::mean(gray_small)[0] < dark_gate_) return filterStable({});
     } catch (...) {}
 
     cv::Mat blob = cv::dnn::blobFromImage(frame, 1.0 / 255.0,
@@ -165,26 +209,32 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
                                           cv::Scalar(), true, false);
 
     std::vector<cv::Mat> outputs;
-    try {
+    {
         std::lock_guard<std::mutex> lock(infer_lock_);
-        net_.setInput(blob);
-        net_.forward(outputs, output_layers_);
-    } catch (...) {
-        return {};
+        if (!enabled_ || net_.empty()) return {};
+        try {
+            net_.setInput(blob);
+            net_.forward(outputs, output_layers_);
+        } catch (...) {
+            return {};
+        }
     }
 
     int min_w = std::max(2, static_cast<int>(w * min_size_percent_));
     int min_h = std::max(2, static_cast<int>(h * min_size_percent_));
-    double min_area = w * h * (min_size_percent_ * min_size_percent_);
+    double min_area = static_cast<double>(w) * h *
+                      (min_size_percent_ * min_size_percent_);
 
     std::vector<cv::Rect> boxes;
     std::vector<float> confidences;
     std::vector<int> class_ids;
 
     for (const cv::Mat& output : outputs) {
+        if (output.empty() || output.type() != CV_32F) continue;
         for (int row = 0; row < output.rows; ++row) {
             const float* det = output.ptr<float>(row);
             int num_classes = output.cols - 5;
+            if (num_classes <= 0) continue;
             int class_id = 0;
             float best = -1.0f;
             for (int c = 0; c < num_classes; ++c) {
@@ -211,21 +261,25 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
         }
     }
 
-    if (boxes.empty()) return {};
+    // Always run the stability filter, even with nothing detected: it is what
+    // ages out stale tracks. Returning early on an empty frame (as this used
+    // to) left dead boxes latched on screen forever.
+    if (boxes.empty()) return filterStable({});
 
     std::vector<int> indices;
     cv::dnn::NMSBoxes(boxes, confidences, conf_threshold_, nms_threshold_, indices);
-    if (indices.empty()) return {};
+    if (indices.empty()) return filterStable({});
 
     std::vector<DetectedObject> raw;
+    raw.reserve(indices.size());
     for (int i : indices) {
         cv::Rect r = boxes[i];
         int cid = class_ids[i];
-        std::string name = (cid >= 0 && cid < static_cast<int>(classes_.size()))
-                               ? classes_[cid] : "UNIDENTIFIED OBJECT";
+        std::string name = (cid >= 0 && cid < static_cast<int>(classes.size()))
+                               ? classes[cid] : "UNIDENTIFIED OBJECT";
         std::string label = name.empty() ? "UNIDENTIFIED OBJECT" : name;
         std::transform(label.begin(), label.end(), label.begin(), ::toupper);
-        cv::Scalar color = (cid >= 0 && cid < static_cast<int>(classes_.size()))
+        cv::Scalar color = (cid >= 0 && cid < static_cast<int>(classes.size()))
                                ? classColor(cid) : cv::Scalar(180, 180, 180);
         raw.push_back({std::max(0, r.x), std::max(0, r.y), r.width, r.height,
                        label, confidences[i], color, 500 + i});
@@ -235,6 +289,8 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
 }
 
 std::vector<DetectedObject> ObjectDetector::filterStable(std::vector<DetectedObject>&& raw) {
+    std::lock_guard<std::mutex> lock(infer_lock_);
+
     const float iou_thresh = 0.30f;
     std::vector<bool> matched(stable_.size(), false);
 
@@ -275,6 +331,11 @@ std::vector<DetectedObject> ObjectDetector::filterStable(std::vector<DetectedObj
     stable_.erase(std::remove_if(stable_.begin(), stable_.end(),
                                  [](const StableEntry& e) { return e.misses > 2; }),
                   stable_.end());
+    // Backstop: a pathological scene (crowd, flickering detector) must not be
+    // able to grow the track table without bound.
+    constexpr size_t kMaxTracks = 64;
+    if (stable_.size() > kMaxTracks)
+        stable_.erase(stable_.begin(), stable_.begin() + (stable_.size() - kMaxTracks));
 
     std::vector<DetectedObject> out;
     for (const auto& st : stable_) {
