@@ -60,6 +60,14 @@ std::vector<int> enumerateVideoNodes();
 // metadata/IR nodes of a UVC device are never reported as cameras.
 std::vector<int> captureNodes();
 
+// Bounded stream pre-flight: opens DEV, negotiates its current format,
+// requests one buffer and polls for a single frame for at most timeout_ms.
+// Returns true when a frame arrived. On failure `why` is a short human reason
+// ("in use by another application", "permission denied", "no frame within
+// 1200 ms", ...). This is what lets a wedged or busy camera fail fast instead
+// of blocking the capture-open path for tens of seconds.
+bool probeStream(const std::string& device, int timeout_ms, std::string& why);
+
 // sysfs card name for a node ("" when unreadable).
 std::string sysName(int index);
 

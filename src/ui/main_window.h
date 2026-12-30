@@ -23,6 +23,7 @@
 #include "core/detection_worker.h"
 #include "core/face_recognizer.h"
 #include "core/object_detector.h"
+#include "core/phone_server.h"
 #include "core/settings.h"
 #include "ui/add_camera_dialog.h"
 #include "ui/camera_widget.h"
@@ -47,6 +48,10 @@ public:
     int selftestYoloSliders();
     // regression self-test (exercises zoom/night/wheel/fps on live camera cards)
     int selftestCanvas();
+    // regression self-test (writes a synthetic clip and checks its fps tag)
+    int selftestRecord();
+    // regression self-test (every theme must actually apply, no shadowing)
+    int selftestTheme();
 
  signals:
     // Emitted from the background open-thread so adding a camera never blocks
@@ -60,6 +65,7 @@ public:
 
  private slots:
     void onAddCamera();
+    void onConnectPhone();
     void onUsbScanFinished(std::vector<core::UsbCamera> cams);
     void pollCamera(const QString& cid);
     void onLightingChange(int value);
@@ -72,6 +78,7 @@ private:
     void setupUi();
     void buildMenuBar();
     void openFaceManager();
+    void openRecordingsDialog();
     void showCameraDiagnostics();
     void closeAllDetached();
     void detectCameras();  // async USB scan
@@ -96,11 +103,13 @@ private:
     void applyLightingTo(CameraWidget* w);
     void applyClaheToAll();
     void detachCamera(CameraWidget* widget);
-    void reattachCamera(CameraWidget* widget);
     void toggleSpotlight(CameraWidget* widget);
 
     // wiring helpers
     void setGlobalModule(const QString& key, bool enabled);
+    // Push every global control value into one worker, using that camera's own
+    // armed-record state (a card's REC button must survive a global toggle).
+    void applyWorkerSettings(const QString& cid, int rec_override = -1);
     void refreshYoloLabel();
     void addEventLog(const QString& text, const QString& color_hex);
 
@@ -163,6 +172,7 @@ private:
 
     // cam list + event log + status
     QVBoxLayout* cam_list_layout_ = nullptr;
+    QMap<QString, QLabel*> cam_list_labels_;
     QListWidget* event_list_ = nullptr;
 
     std::vector<core::UsbCamera> usb_cameras_;
@@ -191,11 +201,21 @@ private:
     QTimer* status_timer_ = nullptr;
     QTimer* save_timer_ = nullptr;
     // Cached recording-directory size; a directory walk per status refresh is
-    // wasted work at 1 Hz.
+    // wasted work at 1 Hz. The cache has a short TTL so new clips show up.
     qint64 cached_media_bytes_ = -1;
+    qint64 cached_media_at_ms_ = 0;
 
     std::shared_ptr<core::ObjectDetector> object_detector_;
     std::shared_ptr<core::FaceRecognizer> face_recognizer_;
+
+    // LAN receiver for phone cameras (page + frame upload over HTTPS,
+    // loopback MJPEG for the in-app CameraSource).
+    core::PhoneCameraServer* phone_server_ = nullptr;
+    int phone_http_port_ = 8777;
+    int phone_https_port_ = 8778;
+
+    // Root for recordings/ and snapshots/ (persisted; "" in settings = auto).
+    QString media_root_;
 
     QString current_theme_ = "Cyberpunk Neon";
     int grid_cols_ = 2;
@@ -209,6 +229,8 @@ private:
     // Last recording flag seen per feed, so pollCamera() only touches the
     // header button on an actual transition.
     QMap<QString, bool> last_rec_state_;
+    // Armed-record state per feed, independent of the global auto-record box.
+    QMap<QString, bool> rec_armed_;
 
     QWidget* grid_host_ = nullptr;
     QGridLayout* grid_layout_ = nullptr;

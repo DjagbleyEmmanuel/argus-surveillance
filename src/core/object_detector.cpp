@@ -54,7 +54,7 @@ bool ObjectDetector::loadModel(const std::string& cfg_path,
 
     enabled_ = false;
     net_ = cv::dnn::Net();  // drops references; OpenCV frees GPU buffers
-    stable_.clear();
+    generation_.fetch_add(1);  // per-thread trackers clear on their next call
     is_bundled_ = cfg_path.empty() && weights_path.empty() && names_path.empty();
 
     std::string cfg = cfg_path.empty() ? models_dir_ + "/yolov4-tiny.cfg" : cfg_path;
@@ -156,7 +156,7 @@ void ObjectDetector::releaseNet() {
     std::lock_guard<std::mutex> lock(infer_lock_);
     net_ = cv::dnn::Net();  // drops references; OpenCV frees GPU buffers
     enabled_ = false;
-    stable_.clear();
+    generation_.fetch_add(1);
 }
 
 // Tiny forward pass to prove the backend/target pair actually works. Callers
@@ -186,6 +186,13 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
     }
 
     const int h = frame.rows, w = frame.cols;
+    // Snapshot the tuning once: the GUI can change it mid-frame, and reading
+    // input_size_ twice in one expression could even mix two values.
+    const int input_size = input_size_.load();
+    const float min_size_percent = min_size_percent_.load();
+    const float conf_threshold = conf_threshold_.load();
+    const float nms_threshold = nms_threshold_.load();
+    const float dark_gate = dark_gate_.load();
 
     // Skip very dark frames (anti-hallucination). Measured on a thumbnail: the
     // mean is what matters, so a 64 px probe is indistinguishable from the
@@ -201,12 +208,17 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
             gray_small = frame;
         }
         cv::cvtColor(gray_small, gray_small, cv::COLOR_BGR2GRAY);
-        if (cv::mean(gray_small)[0] < dark_gate_) return filterStable({});
+        if (cv::mean(gray_small)[0] < dark_gate) return filterStable({});
     } catch (...) {}
 
-    cv::Mat blob = cv::dnn::blobFromImage(frame, 1.0 / 255.0,
-                                          cv::Size(input_size_, input_size_),
-                                          cv::Scalar(), true, false);
+    cv::Mat blob;
+    try {
+        blob = cv::dnn::blobFromImage(frame, 1.0 / 255.0,
+                                     cv::Size(input_size, input_size),
+                                     cv::Scalar(), true, false);
+    } catch (...) {
+        return {};  // malformed input must not kill the camera's yolo thread
+    }
 
     std::vector<cv::Mat> outputs;
     {
@@ -220,10 +232,10 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
         }
     }
 
-    int min_w = std::max(2, static_cast<int>(w * min_size_percent_));
-    int min_h = std::max(2, static_cast<int>(h * min_size_percent_));
+    int min_w = std::max(2, static_cast<int>(w * min_size_percent));
+    int min_h = std::max(2, static_cast<int>(h * min_size_percent));
     double min_area = static_cast<double>(w) * h *
-                      (min_size_percent_ * min_size_percent_);
+                      (min_size_percent * min_size_percent);
 
     std::vector<cv::Rect> boxes;
     std::vector<float> confidences;
@@ -241,7 +253,7 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
                 if (det[5 + c] > best) { best = det[5 + c]; class_id = c; }
             }
             float conf = best;
-            if (!std::isfinite(conf) || conf < conf_threshold_) continue;
+            if (!std::isfinite(conf) || conf < conf_threshold) continue;
 
             float cx = det[0] * w, cy = det[1] * h;
             float bw = det[2] * w, bh = det[3] * h;
@@ -267,7 +279,7 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
     if (boxes.empty()) return filterStable({});
 
     std::vector<int> indices;
-    cv::dnn::NMSBoxes(boxes, confidences, conf_threshold_, nms_threshold_, indices);
+    cv::dnn::NMSBoxes(boxes, confidences, conf_threshold, nms_threshold, indices);
     if (indices.empty()) return filterStable({});
 
     std::vector<DetectedObject> raw;
@@ -289,27 +301,42 @@ std::vector<DetectedObject> ObjectDetector::detect(const cv::Mat& frame) {
 }
 
 std::vector<DetectedObject> ObjectDetector::filterStable(std::vector<DetectedObject>&& raw) {
-    std::lock_guard<std::mutex> lock(infer_lock_);
+    // Per-thread track table. One ObjectDetector instance is shared by every
+    // camera, so a single member table let one camera's detections mark another
+    // camera's tracks as missed and age them out (and a dark frame from one
+    // flushed everybody). Each yolo thread now has its own; a model swap bumps
+    // the generation and clears them lazily.
+    struct Tracker {
+        uint64_t gen = 0;
+        std::vector<StableEntry> entries;
+    };
+    thread_local Tracker tracker;
+    const uint64_t gen = generation_.load();
+    if (tracker.gen != gen) {
+        tracker.entries.clear();
+        tracker.gen = gen;
+    }
+    auto& stable = tracker.entries;
 
     const float iou_thresh = 0.30f;
-    std::vector<bool> matched(stable_.size(), false);
+    std::vector<bool> matched(stable.size(), false);
 
     for (const auto& cand : raw) {
         int best_idx = -1;
         float best_iou = 0.0f;
         cv::Rect cand_rect(cand.x, cand.y, cand.w, cand.h);
-        for (size_t si = 0; si < stable_.size(); ++si) {
+        for (size_t si = 0; si < stable.size(); ++si) {
             if (matched[si]) continue;
-            if (stable_[si].label != cand.label) continue;
-            cv::Rect sr(stable_[si].obj.x, stable_[si].obj.y,
-                        stable_[si].obj.w, stable_[si].obj.h);
+            if (stable[si].label != cand.label) continue;
+            cv::Rect sr(stable[si].obj.x, stable[si].obj.y,
+                        stable[si].obj.w, stable[si].obj.h);
             float iou = boxIoU(cand_rect, sr);
             if (iou > best_iou) { best_iou = iou; best_idx = static_cast<int>(si); }
         }
 
         if (best_idx >= 0 && best_iou >= iou_thresh) {
             matched[best_idx] = true;
-            StableEntry& st = stable_[best_idx];
+            StableEntry& st = stable[best_idx];
             st.hits++;
             st.misses = 0;
             DetectedObject& obj = st.obj;
@@ -320,25 +347,25 @@ std::vector<DetectedObject> ObjectDetector::filterStable(std::vector<DetectedObj
             obj.h = static_cast<int>(a * cand.h + (1 - a) * obj.h);
             obj.confidence = std::max(obj.confidence, cand.confidence);
         } else {
-            stable_.push_back({cand, cand.label, 1, 0});
+            stable.push_back({cand, cand.label, 1, 0});
             matched.push_back(false);
         }
     }
 
-    for (size_t si = 0; si < stable_.size(); ++si) {
-        if (!matched[si]) stable_[si].misses++;
+    for (size_t si = 0; si < stable.size(); ++si) {
+        if (!matched[si]) stable[si].misses++;
     }
-    stable_.erase(std::remove_if(stable_.begin(), stable_.end(),
-                                 [](const StableEntry& e) { return e.misses > 2; }),
-                  stable_.end());
+    stable.erase(std::remove_if(stable.begin(), stable.end(),
+                                [](const StableEntry& e) { return e.misses > 2; }),
+                 stable.end());
     // Backstop: a pathological scene (crowd, flickering detector) must not be
     // able to grow the track table without bound.
     constexpr size_t kMaxTracks = 64;
-    if (stable_.size() > kMaxTracks)
-        stable_.erase(stable_.begin(), stable_.begin() + (stable_.size() - kMaxTracks));
+    if (stable.size() > kMaxTracks)
+        stable.erase(stable.begin(), stable.begin() + (stable.size() - kMaxTracks));
 
     std::vector<DetectedObject> out;
-    for (const auto& st : stable_) {
+    for (const auto& st : stable) {
         if (st.hits >= 2) out.push_back(st.obj);
     }
     return out;

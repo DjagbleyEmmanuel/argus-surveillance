@@ -10,9 +10,19 @@
 #include <QPainterPath>
 #include <QPushButton>
 #include <QFontMetrics>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QTimer>
+#include <QToolTip>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -22,10 +32,15 @@
 
 #include "core/audio.h"
 #include "core/detector.h"
+#include "ui/gamepad.h"
+#include "ui/ptz_pad.h"
 
 namespace ui {
 
 namespace {
+
+// The camera whose PTZ pad is open: the gamepad moves this one.
+CameraWidget* g_ptz_active = nullptr;
 
 // Rounded-header helper for the camera card top bar (keeps the paint area for
 // the video canvas below it, matching the Python header widget).
@@ -37,6 +52,19 @@ QString toolButtonStyle(const QString& color, const QString& hover) {
         "QPushButton:pressed { background: rgba(15,23,42,0.9); }"
         "QPushButton:checked { background: rgba(56,189,248,0.25); border-color: #38bdf8; color: #ffffff; }")
         .arg(color, hover);
+}
+
+// go2rtc API base + stream name from a camera's RTSP URL:
+// rtsp://127.0.0.1:8554/camera1_lens2 -> http://127.0.0.1:1984 + camera1_lens2
+bool parseGo2rtcUrl(const std::string& raw, QString* base, QString* src) {
+    const QUrl u(QString::fromStdString(raw));
+    if (!u.isValid() || u.scheme() != QLatin1String("rtsp")) return false;
+    const QString path = u.path();
+    const QString name = path.startsWith('/') ? path.mid(1) : path;
+    if (name.isEmpty() || u.host().isEmpty()) return false;
+    *src = name;
+    *base = QStringLiteral("http://%1:1984").arg(u.host());
+    return true;
 }
 
 }  // namespace
@@ -93,6 +121,10 @@ public:
     }
 
     void updateFrame(core::DetectionResult result) {
+        // Frozen: keep both the frozen image AND its detection overlays. The
+        // old code assigned the new result first, so boxes/labels drifted over
+        // a still image.
+        if (frozen_) return;
         result_ = std::move(result);
         have_frame_ = !result_.frame.empty();
         if (!have_frame_) {
@@ -100,8 +132,6 @@ public:
             update();
             return;
         }
-        // frozen: keep showing the frozen snapshot, don't repaint from new data
-        if (frozen_) return;
         invalidateCache();
         update();
     }
@@ -141,16 +171,20 @@ public:
 
     void takeSnapshot() {
         if (!have_frame_ || result_.frame.empty()) return;
-        QDir().mkpath("snapshots");
+        QDir().mkpath(snapshot_dir_);
         cv::Mat img = result_.frame.clone();
         int h = img.rows, w = img.cols;
         if (h <= 30) return;  // degenerate frame: nothing to watermark
 
         QString dt = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
-        QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        // Milliseconds: two snapshots in the same second used to overwrite
+        // each other. Camera names are sanitised so a '/' cannot escape the
+        // snapshot folder.
+        QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz");
         QString cam_clean = QString::fromStdString(camera_name_);
-        cam_clean.replace(' ', '_');
-        QString path = QString("snapshots/%1_%2.png").arg(cam_clean, ts);
+        for (QChar& ch : cam_clean)
+            if (!ch.isLetterOrNumber() && ch != '-' && ch != '_') ch = '_';
+        QString path = QString("%1/%2_%3.png").arg(snapshot_dir_, cam_clean, ts);
 
         // bottom watermark bar
         cv::rectangle(img, {0, h - 30}, {w, h}, cv::Scalar(10, 10, 20), cv::FILLED);
@@ -179,6 +213,7 @@ public:
     bool zoomActive() const { return zoom_active_; }
 
     void setCameraName(const std::string& n) { camera_name_ = n; }
+    void setSnapshotDir(const QString& d) { if (!d.isEmpty()) snapshot_dir_ = d; }
 
     // Feed state comes from the device status, NOT from a frame-arrival timer:
     // deriving it from liveness let the badge claim "NO SIGNAL" while the status
@@ -685,6 +720,7 @@ private:
     cv::Mat warmth_lut_;
     double warmth_lut_w_ = 1e9;
     std::string camera_name_;
+    QString snapshot_dir_ = QStringLiteral("snapshots");
 
     bool show_night_vision_ = false;
     bool show_hud_ = true;
@@ -730,6 +766,7 @@ public:
     QPushButton* pause_btn = nullptr;
     QPushButton* stop_btn = nullptr;
     QPushButton* mic_btn = nullptr;
+    QPushButton* remote_audio_btn = nullptr;
     QPushButton* hud_btn = nullptr;
     QPushButton* obj_btn = nullptr;
     QPushButton* scan_btn = nullptr;
@@ -739,6 +776,7 @@ public:
     QPushButton* settings_btn = nullptr;
     QPushButton* remove_btn = nullptr;
     QPushButton* edf_btn = nullptr;
+    QPushButton* ptz_btn = nullptr;
     // Priority order (highest first) per row, plus the rows themselves, so each
     // strip can drop its tail when the card is too narrow to fit it.
     QList<QPushButton*> tool_order;
@@ -746,6 +784,7 @@ public:
     QWidget* toggle_bar = nullptr;
     QHBoxLayout* toggle_layout = nullptr;
     QList<QPushButton*> toggle_order;
+
 
     // collapsible mic monitor row (sits under the toggle strip)
     QWidget* mic_bar = nullptr;
@@ -761,6 +800,10 @@ void CameraWidget::onMicToggled(bool enabled) {
             // Never fail silently: revert the button.
             QSignalBlocker blocker(header_->mic_btn);
             header_->mic_btn->setChecked(false);
+            header_->mic_btn->setToolTip("Microphone unavailable: PulseAudio loopback failed");
+            QToolTip::showText(header_->mic_btn->mapToGlobal(QPoint(0, 0)),
+                              "Microphone unavailable: PulseAudio loopback failed",
+                              header_->mic_btn);
             qWarning("camera_widget: pulse loopback failed for %s",
                      camera_->name().c_str());
             return;
@@ -788,7 +831,13 @@ CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera,
     : QWidget(parent), camera_(std::move(camera)), mic_volume_(mic_volume) {
     setMinimumSize(320, 220);
     setObjectName("cameraWidget");
+    net_ = new QNetworkAccessManager(this);
     buildUi();
+
+    // Xbox controller: moves whichever camera's PTZ pad was opened last.
+    connect(Gamepad::instance(), &Gamepad::directionChanged, this, [this](int op) {
+        if (op != 0 && g_ptz_active == this) ptzMove(op);
+    });
 
     // Periodic mirror of the real on-device control (never a cached guess).
     // Also re-probes support on unsupported models so a hotplugged camera that
@@ -807,6 +856,16 @@ CameraWidget::CameraWidget(std::shared_ptr<core::CameraSource> camera,
     connect(health_timer_, &QTimer::timeout, this, &CameraWidget::refreshHealth);
     health_timer_->start();
     QTimer::singleShot(0, this, &CameraWidget::refreshHealth);
+
+    // pactl is a subprocess (up to 2 s): dragging the mic slider must not spawn
+    // one per tick. The label updates immediately, the device follows once the
+    // user settles.
+    mic_vol_timer_ = new QTimer(this);
+    mic_vol_timer_->setSingleShot(true);
+    mic_vol_timer_->setInterval(200);
+    connect(mic_vol_timer_, &QTimer::timeout, this, [this] {
+        if (mic_enabled_) core::audio::setSourceVolume(header_->mic_vol_slider->value());
+    });
 }
 
 void CameraWidget::refreshHealth() {
@@ -835,6 +894,7 @@ CameraWidget::~CameraWidget() {
     if (mic_module_id_ > 0) core::audio::stopMonitor(mic_module_id_);
     mic_module_id_ = -1;
     mic_enabled_ = false;
+    core::audio::stopRemotePlayback(camera_->sourceUrl());
 }
 
 void CameraWidget::buildUi() {
@@ -885,6 +945,7 @@ void CameraWidget::buildHeader() {
     header_->status_icon->setFixedWidth(16);
 
     header_->name_label = new QLabel(QString::fromStdString(camera_->name()));
+    header_->name_label->setObjectName("camName");
     header_->name_label->setStyleSheet(
         "color: #f8fafc; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; background: transparent;");
     // Long device names ("Integrated_Webcam_HD: Integrate (video0)") used to
@@ -969,8 +1030,12 @@ void CameraWidget::buildHeader() {
     to_toggle(header_->scan_btn);
     add_tool(header_->zoom_btn, "🔍", "Toggle Smooth Pan / Zoom", "#38bdf8", "#7dd3fc");
     to_toggle(header_->zoom_btn);
+    add_tool(header_->ptz_btn, "🕹", "Pan / Tilt this camera (go2rtc motor)", "#38bdf8", "#7dd3fc");
+    to_toggle(header_->ptz_btn);
     add_tool(header_->mic_btn, "🎤", "Live-monitor this microphone", "#4ade80", "#86efac");
     to_toggle(header_->mic_btn);
+    add_tool(header_->remote_audio_btn, "🔈", "Play this camera's audio", "#38bdf8", "#7dd3fc");
+    to_toggle(header_->remote_audio_btn);
     // exposure_dynamic_framerate: per-camera night control. Hidden unless the
     // device actually exposes it (runtime-probed, never assumed). Value is
     // mirrored from the device on an interval.
@@ -991,9 +1056,9 @@ void CameraWidget::buildHeader() {
         header_->stop_btn,    header_->spotlight_btn, header_->popout_btn,
     };
     header_->toggle_order = {
-        header_->zoom_btn,  header_->night_btn,   header_->hud_btn,
-        header_->mic_btn,   header_->obj_btn,    header_->scan_btn,
-        header_->edf_btn,
+        header_->zoom_btn,  header_->ptz_btn,     header_->night_btn,
+        header_->hud_btn,   header_->mic_btn,     header_->remote_audio_btn,
+        header_->obj_btn,   header_->scan_btn,    header_->edf_btn,
     };
 
     // ---- collapsible mic monitor row (hidden until 🎤 on) ----
@@ -1036,6 +1101,39 @@ void CameraWidget::buildHeader() {
     mrow->addWidget(header_->mic_vol_label);
     mrow->addStretch();
     header_->mic_bar->hide();
+
+    // ---- floating, draggable PTZ joystick pad (hidden until 🕹 on) ----
+    ptz_pad_ = new PtzPad(this);
+    connect(ptz_pad_, &PtzPad::moveRequested, this, &CameraWidget::ptzMove);
+    connect(ptz_pad_, &PtzPad::presetRequested, this,
+            [this](const QByteArray& verb, const QString& name, bool thenMove) {
+                ptzPresetRequest(verb, name, thenMove);
+            });
+    connect(ptz_pad_, &PtzPad::savePresetRequested, this, [this] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(
+            this, QStringLiteral("Save Preset"),
+            QStringLiteral("Preset name for %1:").arg(QString::fromStdString(camera_->name())),
+            QLineEdit::Normal, ptz_pad_->currentPreset(), &ok).trimmed();
+        if (ok && !name.isEmpty()) ptzPresetRequest("PUT", name, false);
+    });
+    connect(ptz_pad_, &PtzPad::closeRequested, this, [this] {
+        header_->ptz_btn->setChecked(false);
+    });
+
+    // PTZ panel opens on demand; only RTSP (go2rtc) feeds can move.
+    header_->ptz_btn->setCheckable(true);
+    connect(header_->ptz_btn, &QPushButton::toggled, this, [this](bool on) {
+        if (on) {
+            g_ptz_active = this;
+            ptz_pad_->showPad();
+            ptzRefreshPosition();
+            ptzRefreshPresets();
+        } else {
+            if (g_ptz_active == this) g_ptz_active = nullptr;
+            ptz_pad_->hide();
+        }
+    });
 
     // ---- connections ----
     connect(header_->snap_btn, &QPushButton::clicked, this, [this] { canvas_->takeSnapshot(); });
@@ -1081,6 +1179,23 @@ void CameraWidget::buildHeader() {
     audio_available_ = core::audio::captureAvailable();
     header_->mic_btn->setCheckable(true);
     connect(header_->mic_btn, &QPushButton::toggled, this, &CameraWidget::onMicToggled);
+    header_->remote_audio_btn->setCheckable(true);
+    connect(header_->remote_audio_btn, &QPushButton::toggled, this, [this](bool v) {
+        const std::string url = camera_->sourceUrl();
+        if (v) {
+            if (!core::audio::startRemotePlayback(url)) {
+                QSignalBlocker blocker(header_->remote_audio_btn);
+                header_->remote_audio_btn->setChecked(false);
+                header_->remote_audio_btn->setToolTip("Remote audio unavailable for this feed");
+                qWarning("camera_widget: remote audio failed for %s", camera_->name().c_str());
+            }
+        } else {
+            core::audio::stopRemotePlayback(url);
+        }
+    });
+    // USB feeds carry no audio track; hide the control there.
+    if (camera_->sourceType() == core::CameraType::USB)
+        header_->remote_audio_btn->hide();
     connect(header_->mic_mute_btn, &QPushButton::toggled, this,
             [this](bool m) {
                 core::audio::setSourceMute(m);
@@ -1092,8 +1207,8 @@ void CameraWidget::buildHeader() {
             [this](int v) {
                 mic_volume_ = v;
                 header_->mic_vol_label->setText(QString("%1%").arg(v));
-                if (mic_enabled_) core::audio::setSourceVolume(v);
                 emit micVolumeChanged(v);
+                if (mic_enabled_ && mic_vol_timer_) mic_vol_timer_->start();
             });
 
     header_->hud_btn->setCheckable(true);
@@ -1195,6 +1310,8 @@ void CameraWidget::buildFooter() {
     auto* res = new QLabel("");
     res->setObjectName("camFooterRes");
     res->setStyleSheet("color: #64748b; font-size: 10px; background: transparent;");
+    footer_info_ = info;
+    footer_res_ = res;
 
     ftr->addWidget(footer_fps_);
     ftr->addWidget(perf_label_);
@@ -1210,16 +1327,16 @@ void CameraWidget::toggleSettingsPanel() {
 }
 
 void CameraWidget::refreshDynamicFramerate() {
+    // The probe spawns v4l2-ctl (up to 2 s): hand it to the capture thread and
+    // only mirror the cached result here. Running it on the GUI thread froze
+    // the whole window every few seconds on cameras without the control.
+    camera_->requestDynamicFramerateProbe();
     if (!camera_->edfSupported()) {
-        // Hotplug re-detect: an unsupported model may gain the control.
-        camera_->refreshDynamicFramerate(false);
-        if (!camera_->edfSupported()) {
-            if (edf_supported_) {
-                edf_supported_ = false;
-                updateHeaderLayout();
-            }
-            return;
+        if (edf_supported_) {
+            edf_supported_ = false;
+            updateHeaderLayout();
         }
+        return;
     }
     const int val = camera_->edfValue();
     if (val < 0) return;
@@ -1229,7 +1346,9 @@ void CameraWidget::refreshDynamicFramerate() {
     }
     edf_value_ = val;
     QSignalBlocker blocker(header_->edf_btn);
-    header_->edf_btn->setVisible(true);
+    // Visibility belongs to the responsive pass: forcing it visible here made
+    // the DR button reappear on a narrow card after updateHeaderLayout() had
+    // deliberately dropped it, overflowing the toggle strip again.
     header_->edf_btn->setChecked(val == 1);
     header_->edf_btn->setText(val == 1 ? "DR●" : "DR");
 }
@@ -1280,6 +1399,10 @@ void CameraWidget::updateHeaderLayout() {
         if (b == header_->pause_btn || b == header_->stop_btn) return recording_;
         if (b == header_->edf_btn) return edf_supported_;
         if (b == header_->mic_btn) return audio_available_;
+        if (b == header_->remote_audio_btn)
+            return camera_->sourceType() != core::CameraType::USB;
+        if (b == header_->ptz_btn)
+            return camera_->sourceType() == core::CameraType::RTSP;
         return true;
     };
 
@@ -1317,7 +1440,7 @@ void CameraWidget::resizeEvent(QResizeEvent* event) {
     // geometry. Shrinking a detached window fires one resizeEvent, so a single
     // pass based on pre-layout state is not enough.
     QTimer::singleShot(0, this, &CameraWidget::updateHeaderLayout);
-    canvas_->update();
+    if (canvas_) canvas_->update();
 }
 
 QString CameraWidget::elideName(int width) const {
@@ -1351,6 +1474,21 @@ void CameraWidget::updateFrame(core::DetectionResult result) {
 
     const bool recording = result.recording;
     const bool paused = result.paused;
+    // Footer readouts that used to be empty labels forever.
+    const QString res_text = result.frame.empty()
+                                 ? QString()
+                                 : QString("%1x%2").arg(result.frame.cols).arg(result.frame.rows);
+    if (res_text != res_text_) {
+        res_text_ = res_text;
+        if (footer_res_) footer_res_->setText(res_text);
+    }
+    const QString info_text = result.problems.empty()
+                                  ? QString()
+                                  : QString("⚠ %1").arg(result.problems.size());
+    if (info_text != info_text_) {
+        info_text_ = info_text;
+        if (footer_info_) footer_info_->setText(info_text);
+    }
     canvas_->updateFrame(std::move(result));
     if (recording != recording_shown_) setRecordingState(recording);
     if (paused != paused_shown_) setPausedState(paused);
@@ -1358,15 +1496,21 @@ void CameraWidget::updateFrame(core::DetectionResult result) {
 
 void CameraWidget::setRecordingState(bool rec) {
     recording_shown_ = rec;
+    recording_ = rec;  // pause/stop applicability is derived from this
+    const bool changed = header_->rec_indicator->isVisible() != rec;
     header_->rec_indicator->setVisible(rec);
     header_->rec_btn->blockSignals(true);
     header_->rec_btn->setChecked(rec);
     header_->rec_btn->blockSignals(false);
+    // The REC chip consumes header width; re-run the fit so it can never push
+    // the action buttons over the camera name.
+    if (changed) updateHeaderLayout();
 }
 
 void CameraWidget::setPausedState(bool paused) {
     paused_shown_ = paused;
-    if (!header_->pause_btn->isVisible()) return;
+    // Update even while the pause button is hidden: it becomes visible the
+    // moment recording is armed and must not show a stale state then.
     header_->pause_btn->blockSignals(true);
     header_->pause_btn->setChecked(paused);
     header_->pause_btn->blockSignals(false);
@@ -1453,8 +1597,11 @@ void CameraWidget::setFps(int fps) {
     fps_combo_->blockSignals(true);
     QString t = QString::number(fps);
     if (fps_combo_->findText(t) < 0) {
-        fps_combo_->addItem(t);
-        fps_combo_->model()->sort(0);
+        // Insert numerically: model()->sort(0) sorted strings, so "5" landed
+        // after "30".
+        int pos = 0;
+        while (pos < fps_combo_->count() && fps_combo_->itemText(pos).toInt() < fps) ++pos;
+        fps_combo_->insertItem(pos, t);
     }
     fps_combo_->setCurrentText(t);
     fps_combo_->blockSignals(false);
@@ -1468,9 +1615,97 @@ int CameraWidget::selectedFps() const {
 
 void CameraWidget::takeSnapshot() { canvas_->takeSnapshot(); }
 
+void CameraWidget::setSnapshotDir(const QString& dir) {
+    if (canvas_) canvas_->setSnapshotDir(dir);
+}
+
 cv::Mat CameraWidget::latestFrame() const {
     if (!canvas_ || !canvas_->hasFrame()) return cv::Mat();
     return canvas_->latestRawFrame();
+}
+
+// ---- PTZ via the local go2rtc motor API ----
+
+void CameraWidget::ptzMove(int operation) {
+    QString base, src;
+    if (!net_ || !parseGo2rtcUrl(camera_->sourceUrl(), &base, &src)) return;
+    QUrl url(base + "/api/xiaomi/motor");
+    QUrlQuery q;
+    q.addQueryItem("src", src);
+    q.addQueryItem("operation", QString::number(operation));
+    url.setQuery(q);
+    QNetworkReply* reply = net_->post(QNetworkRequest(url), QByteArray());
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString msg = QString::fromUtf8(reply->readAll()).trimmed();
+            ptz_pad_->setPositionText(msg.isEmpty() ? QStringLiteral("move failed") : msg);
+        }
+        reply->deleteLater();
+        // The camera needs a moment to finish the step before it reports the
+        // new position.
+        QTimer::singleShot(450, this, &CameraWidget::ptzRefreshPosition);
+    });
+}
+
+void CameraWidget::ptzRefreshPosition() {
+    QString base, src;
+    if (!net_ || !parseGo2rtcUrl(camera_->sourceUrl(), &base, &src)) return;
+    QUrl url(base + "/api/xiaomi/motor/position");
+    QUrlQuery q;
+    q.addQueryItem("src", src);
+    url.setQuery(q);
+    QNetworkReply* reply = net_->get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        const QByteArray body = reply->readAll();
+        if (reply->error() == QNetworkReply::NoError) {
+            const QJsonObject o = QJsonDocument::fromJson(body).object();
+            ptz_pad_->setPositionText(QStringLiteral("%1° / %2°")
+                                          .arg(o.value("angle").toInt())
+                                          .arg(o.value("elevation").toInt()));
+        } else {
+            const QString msg = QString::fromUtf8(body).trimmed();
+            ptz_pad_->setPositionText(msg.isEmpty() ? QStringLiteral("PTZ n/a") : msg);
+        }
+        reply->deleteLater();
+    });
+}
+
+void CameraWidget::ptzRefreshPresets() {
+    QString base, src;
+    if (!net_ || !parseGo2rtcUrl(camera_->sourceUrl(), &base, &src)) return;
+    QUrl url(base + "/api/xiaomi/motor/presets");
+    QUrlQuery q;
+    q.addQueryItem("src", src);
+    url.setQuery(q);
+    QNetworkReply* reply = net_->get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (reply->error() == QNetworkReply::NoError) {
+            const QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
+            ptz_pad_->setPresets(o.keys());
+        }
+        reply->deleteLater();
+    });
+}
+
+void CameraWidget::ptzPresetRequest(const QByteArray& verb, const QString& name,
+                                    bool thenRefreshPos) {
+    QString base, src;
+    if (!net_ || !parseGo2rtcUrl(camera_->sourceUrl(), &base, &src)) return;
+    QUrl url(base + "/api/xiaomi/motor/presets");
+    QUrlQuery q;
+    q.addQueryItem("src", src);
+    q.addQueryItem("name", name);
+    url.setQuery(q);
+    QNetworkReply* reply = net_->sendCustomRequest(QNetworkRequest(url), verb);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, thenRefreshPos] {
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString msg = QString::fromUtf8(reply->readAll()).trimmed();
+            ptz_pad_->setPositionText(msg.isEmpty() ? QStringLiteral("preset failed") : msg);
+        }
+        reply->deleteLater();
+        ptzRefreshPresets();
+        if (thenRefreshPos) ptzRefreshPosition();
+    });
 }
 
 }  // namespace ui

@@ -54,15 +54,16 @@ int runV4l2Ctl(const QStringList& args, int timeout_ms, QString* out = nullptr) 
         reap();
         return -1;
     }
-    p.readAllStandardOutput();
-    p.readAllStandardError();
     if (!p.waitForFinished(timeout_ms)) {
         reap();
         return -1;
     }
-    p.readAllStandardOutput();
+    // Read the output ONCE, after the child finished: the old code drained
+    // stdout before this and then read again into `out`, so `out` was always
+    // empty and every v4l2-ctl parsing fallback was dead code.
+    const QByteArray so = p.readAllStandardOutput();
     p.readAllStandardError();
-    if (out) *out = QString::fromLocal8Bit(p.readAllStandardOutput());
+    if (out) *out = QString::fromLocal8Bit(so);
     return p.exitCode();
 }
 
@@ -149,6 +150,7 @@ std::optional<CameraType> CameraSource::detectType(const std::string& source_url
 
 bool CameraSource::open() {
     status_ = CameraStatus::CONNECTING;
+    last_error_.clear();
     std::lock_guard<std::mutex> lock(cap_mutex_);
     try {
         auto cap = std::make_unique<cv::VideoCapture>();
@@ -158,9 +160,21 @@ bool CameraSource::open() {
             const UsbIdentity ident = getUsbIdentity(std::stoi(source_url_));
             usb_sys_name_ = ident.sys_name;
             usb_bus_path_ = ident.bus_path;
+
+            // Bounded pre-flight. OpenCV's V4L2 read timeout is not honoured on
+            // every driver, so a wedged node could block this open for tens of
+            // seconds (and the app's close joins this thread). One poll with a
+            // hard timeout gives a fast, explicable failure instead.
+            std::string why;
+            if (!v4l2probe::probeStream(devicePath(), 2000, why)) {
+                last_error_ = "stream test failed: " + why;
+                status_ = CameraStatus::ERROR;
+                return false;
+            }
         }
 
         if (!openHandle(*cap, type_, source_url_)) {
+            last_error_ = "the device could not be opened (busy, missing or permission denied)";
             status_ = CameraStatus::ERROR;
             return false;  // cap stays local; no half-open handle is published
         }
@@ -171,14 +185,18 @@ bool CameraSource::open() {
         cv::Mat frame;
         if (!cap_->read(frame) || frame.empty()) {
             cap_.reset();
+            last_error_ = "the device opened but delivered no frame (driver or hardware error)";
             status_ = CameraStatus::ERROR;
             return false;
         }
 
         int w = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_WIDTH));
         int h = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_HEIGHT));
-        resolution_ = (w > 0 && h > 0) ? std::make_pair(w, h)
-                                       : std::make_pair(frame.cols, frame.rows);
+        {
+            std::lock_guard<std::mutex> meta(meta_mutex_);
+            resolution_ = (w > 0 && h > 0) ? std::make_pair(w, h)
+                                          : std::make_pair(frame.cols, frame.rows);
+        }
         status_ = CameraStatus::ONLINE;
         last_frame_time_ =
             std::chrono::duration<double>(std::chrono::steady_clock::now()
@@ -187,8 +205,9 @@ bool CameraSource::open() {
         // every reconnect (covers both open() and reconnect()).
         if (type_ == CameraType::USB) refreshDynamicFramerate(true);
         return true;
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
         cap_.reset();
+        last_error_ = e.what();
         status_ = CameraStatus::ERROR;
         return false;
     }
@@ -222,8 +241,14 @@ bool CameraSource::reconnect() {
 
 void CameraSource::applyPixelFormat() {
     // Assumes cap_mutex_ is held and cap_ is a freshly opened device.
-    if (type_ != CameraType::USB || pixel_format_.empty()) return;
-    const std::string code = fourccOf(pixel_format_);
+    if (type_ != CameraType::USB) return;
+    std::string current;
+    {
+        std::lock_guard<std::mutex> meta(meta_mutex_);
+        current = pixel_format_;
+    }
+    if (current.empty()) return;
+    const std::string code = fourccOf(current);
     if (code.size() != 4) return;
     const int want = cv::VideoWriter::fourcc(code[0], code[1], code[2], code[3]);
     cap_->set(cv::CAP_PROP_FOURCC, want);
@@ -232,8 +257,10 @@ void CameraSource::applyPixelFormat() {
     const int actual = static_cast<int>(cap_->get(cv::CAP_PROP_FOURCC));
     if (actual != want) {
         const std::string actual_code = fourccString(actual);
-        if (!actual_code.empty() && actual_code != code)
+        if (!actual_code.empty() && actual_code != code) {
+            std::lock_guard<std::mutex> meta(meta_mutex_);
             pixel_format_ = labelForFourcc(actual_code);
+        }
     }
 }
 
@@ -248,6 +275,10 @@ void CameraSource::captureLoop() {
         // capture thread so the GUI never blocks on V4L2 renegotiation.
         applyPending();
 
+        // Night-control capability probe, requested by the GUI timer. Runs
+        // here because v4l2-ctl is a blocking child process.
+        if (edf_probe_requested_.exchange(false)) refreshDynamicFramerate(false);
+
         bool is_opened = false;
         {
             std::lock_guard<std::mutex> lock(cap_mutex_);
@@ -260,7 +291,10 @@ void CameraSource::captureLoop() {
             // reconnect backoff
             for (int i = 0; i < static_cast<int>(reconnect_delay_ * 10) && running_ && !stop_event_; ++i)
                 std::this_thread::sleep_for(100ms);
-            if (reconnect()) reconnect_delay_ = 2.0;
+            if (reconnect())
+                reconnect_delay_ = 2.0;
+            else  // a permanently dead source must not retry every 2 s forever
+                reconnect_delay_ = std::min(reconnect_delay_ * 1.5, 30.0);
             fail_count = 0;
             continue;
         }
@@ -360,6 +394,7 @@ bool CameraSource::setResolution(int width, int height) {
     int rw = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_WIDTH));
     int rh = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_HEIGHT));
     if (rw > 0 && rh > 0) {
+        std::lock_guard<std::mutex> meta(meta_mutex_);
         resolution_ = {rw, rh};
         return true;
     }
@@ -375,7 +410,10 @@ bool CameraSource::setFps(double fps) {
 
 bool CameraSource::setPixelFormat(const std::string& pixel_format) {
     std::lock_guard<std::mutex> lock(cap_mutex_);
-    pixel_format_ = pixel_format;
+    {
+        std::lock_guard<std::mutex> meta(meta_mutex_);
+        pixel_format_ = pixel_format;
+    }
     if (!cap_ || !cap_->isOpened()) return true;  // applied on next open
     std::string code = fourccOf(pixel_format);
     if (code.size() != 4) return true;
@@ -390,7 +428,10 @@ void CameraSource::setResolutionAsync(int width, int height) {
         std::this_thread::sleep_for(50ms);
         int rw = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_WIDTH));
         int rh = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_HEIGHT));
-        if (rw > 0 && rh > 0) resolution_ = {rw, rh};
+        if (rw > 0 && rh > 0) {
+            std::lock_guard<std::mutex> meta(meta_mutex_);
+            resolution_ = {rw, rh};
+        }
     });
 }
 
@@ -402,7 +443,10 @@ void CameraSource::setFpsAsync(double fps) {
 }
 
 void CameraSource::requestPixelFormat(const std::string& pixel_format) {
-    pixel_format_ = pixel_format;
+    {
+        std::lock_guard<std::mutex> meta(meta_mutex_);
+        pixel_format_ = pixel_format;
+    }
     {
         std::lock_guard<std::mutex> lk(cmd_mutex_);
         need_reopen_ = true;  // honored by captureLoop() -> reconnect()
@@ -453,39 +497,28 @@ std::string CameraSource::devicePath() const {
 }
 
 void CameraSource::refreshDynamicFramerate(bool apply_pref) {
+    // Native VIDIOC_QUERYCTRL/G_CTRL/S_CTRL ioctls (see v4l2_ctl.cpp): a few
+    // microseconds, so no subprocess, no capture-thread stall and no backoff.
+    // The result is published only at the end: writing "unsupported" first made
+    // the GUI hide the DR button between a probe request and its completion.
     const std::string dev = devicePath();
-    // Polling path (`apply_pref == false`) is driven by a per-camera UI timer.
-    // Each miss costs a `v4l2-ctl -l` child process (up to 2 s), so back off
-    // exponentially instead of spawning one every tick for the whole session on
-    // models that simply do not expose the control.
-    if (!apply_pref) {
-        const double now =
-            std::chrono::duration<double>(std::chrono::steady_clock::now()
-                                              .time_since_epoch()).count();
-        if (now < edf_next_probe_.load()) return;
-        const int misses = edf_probe_misses_.load();
-        edf_next_probe_.store(now + std::min(30.0, 4.0 * std::pow(2.0, misses)));
-    }
-
-    edf_supported_ = false;
-    edf_value_ = -1;
-    if (dev.empty()) return;
-    if (!v4l2ctl::controlSupported(dev, v4l2ctl::kExposureDynamicFramerate)) {
-        if (apply_pref) edf_probe_misses_.store(0);
-        else edf_probe_misses_.fetch_add(1);
+    if (dev.empty() || !v4l2ctl::controlSupported(dev, v4l2ctl::kExposureDynamicFramerate)) {
+        edf_supported_ = false;
+        edf_value_ = -1;
         return;
     }
-    edf_probe_misses_.store(0);
-    edf_supported_ = true;
-    auto val = v4l2ctl::getControl(dev, v4l2ctl::kExposureDynamicFramerate);
-    edf_value_ = val ? *val : -1;
+    int value = -1;
+    if (auto val = v4l2ctl::getControl(dev, v4l2ctl::kExposureDynamicFramerate))
+        value = *val;
     if (apply_pref && edf_pref_.load() >= 0) {
         const int want = edf_pref_.load();
-        if (edf_value_ != want &&
+        if (value != want &&
             v4l2ctl::setControl(dev, v4l2ctl::kExposureDynamicFramerate, want) == 0) {
-            edf_value_ = want;
+            value = want;
         }
     }
+    edf_value_ = value;
+    edf_supported_ = true;
 }
 
 int CameraSource::setDynamicFramerate(int value) {
@@ -504,6 +537,16 @@ bool CameraSource::isOnline() const {
     double now = std::chrono::duration<double>(
                      std::chrono::steady_clock::now().time_since_epoch()).count();
     return (now - last_frame_time_.load()) < 5.0;
+}
+
+std::pair<int, int> CameraSource::resolution() const {
+    std::lock_guard<std::mutex> lock(meta_mutex_);
+    return resolution_;
+}
+
+std::string CameraSource::pixelFormat() const {
+    std::lock_guard<std::mutex> lock(meta_mutex_);
+    return pixel_format_;
 }
 
 double CameraSource::uptime() const {
@@ -541,7 +584,7 @@ std::vector<std::pair<int, int>> CameraSource::enumerateResolutions() const {
             }
         } catch (...) {}
         if (!sizes.empty()) {
-            const auto cur = resolution_;
+            const auto cur = resolution();
             if (cur.first > 0 && cur.second > 0) {
                 auto it = std::find(sizes.begin(), sizes.end(), cur);
                 if (it != sizes.end()) sizes.erase(it);
@@ -556,7 +599,7 @@ std::vector<std::pair<int, int>> CameraSource::enumerateResolutions() const {
     std::vector<std::pair<int, int>> sizes = {
         {160, 120}, {320, 240}, {640, 480}, {800, 600},
         {1024, 768}, {1280, 720}, {1280, 1024}, {1920, 1080}};
-    auto cur = resolution_;
+    auto cur = resolution();
     if (cur.first > 0 && cur.second > 0) {
         auto it = std::find(sizes.begin(), sizes.end(), cur);
         if (it != sizes.end()) sizes.erase(it);
@@ -688,50 +731,34 @@ int CameraSource::resolveUsbIndex(const std::string& bus_path,
 }
 
 std::vector<UsbCamera> CameraSource::detectUsbCameras() {
-    // Sequential v4l2-ctl child-probe with a hard 2.5s timeout. MUST stay
-    // sequential — streaming multiple devices at once wedges the USB controller.
-    //   rc=0 + clean stderr           -> streamed a frame -> include
-    //   rc=0 + "busy" stderr          -> held by another app -> include
-    //   rc=0 + "timeout" stderr       -> dead node that failed fast -> exclude
-    //   killed by timeout (hang)      -> dead node -> exclude
-    //
-    // When v4l2-ctl is missing we cannot stream-probe, but reporting "no
-    // cameras" would be a lie: every node that the kernel says can capture is
-    // a camera. Return those and let the capture thread do the real test.
-    const bool probe = haveV4l2Ctl();
-
+    // Sequential, bounded, native stream probe (poll with a hard timeout).
+    // MUST stay sequential: streaming several USB cameras at once can wedge the
+    // controller. A failed probe is only a hint - the node is still a camera
+    // (busy, wedged or flaky devices may work after a replug) - so every
+    // capture node is listed with an annotation instead of being hidden.
     std::vector<UsbCamera> result;
     for (int idx : usbCaptureIndices()) {
-        bool ok = true;
-        bool busy = false;
-        if (probe) {
-            ok = false;
-            QProcess p;
-            p.start(QStringLiteral("v4l2-ctl"),
-                    {QStringLiteral("-d"), QStringLiteral("/dev/video%1").arg(idx),
-                     QStringLiteral("--stream-count=1"),
-                     QStringLiteral("--stream-mmap")});
-            if (p.waitForStarted(2000) && p.waitForFinished(2500)) {
-                const QString err =
-                    QString::fromLocal8Bit(p.readAllStandardError()).toLower();
-                if (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0 &&
-                    !err.contains(QStringLiteral("timeout"))) {
-                    ok = true;
-                    busy = err.contains(QStringLiteral("busy")) ||
-                           err.contains(QStringLiteral("device or resource busy"));
-                }
-            } else if (p.state() != QProcess::NotRunning) {
-                p.kill();
-                p.waitForFinished(500);
-            }
+        std::string why;
+        const bool ok =
+            v4l2probe::probeStream("/dev/video" + std::to_string(idx), 1200, why);
+        QString note;
+        if (!ok) {
+            const QString w = QString::fromStdString(why).toLower();
+            if (w.contains(QStringLiteral("in use")))
+                note = QStringLiteral(" [in use]");
+            else if (w.contains(QStringLiteral("permission")))
+                note = QStringLiteral(" [no permission]");
+            else if (w.contains(QStringLiteral("no frame")))
+                note = QStringLiteral(" [no signal]");
+            else
+                note = QStringLiteral(" [%1]").arg(QString::fromStdString(why));
         }
-        if (!ok) continue;
 
         const UsbIdentity ident = getUsbIdentity(idx);
         std::string name = ident.sys_name.empty() ? "USB Camera " + std::to_string(idx)
                                                   : ident.sys_name;
-        if (busy) name += " [in use]";
-        result.push_back({idx, name + " (video" + std::to_string(idx) + ")"});
+        result.push_back({idx, name + note.toStdString() + " (video" +
+                                   std::to_string(idx) + ")"});
     }
     return result;
 }

@@ -14,6 +14,8 @@
 
 #include <opencv2/imgcodecs.hpp>
 
+#include <algorithm>
+
 namespace ui {
 
 FaceManagerDialog::FaceManagerDialog(std::shared_ptr<core::FaceRecognizer> recognizer,
@@ -148,7 +150,15 @@ void FaceManagerDialog::refreshPreview() {
     if (!frame_provider_) return;
     cv::Mat frame = frame_provider_();
     if (frame.empty()) return;
-    cv::cvtColor(frame, rgb_, cv::COLOR_BGR2RGB);
+    // Downscale BEFORE the colour convert: a 1080p/4K frame was copied and
+    // converted in full twice a second just to fill a 160x120 label.
+    cv::Mat small;
+    const double s = std::min({1.0, 160.0 / frame.cols, 120.0 / frame.rows});
+    if (s < 1.0)
+        cv::resize(frame, small, cv::Size(), s, s, cv::INTER_AREA);
+    else
+        small = frame;
+    cv::cvtColor(small, rgb_, cv::COLOR_BGR2RGB);
     QImage qimg(rgb_.data, rgb_.cols, rgb_.rows,
                 static_cast<int>(rgb_.step), QImage::Format_RGB888);
     preview_lbl_->setPixmap(QPixmap::fromImage(qimg).scaled(
@@ -169,6 +179,7 @@ void FaceManagerDialog::startAutoCapture() {
         return;
     }
     capture_count_ = 0;
+    capture_failures_ = 0;
     capture_target_ = samples_spin_->value();
     capturing_ = true;
     // Batch the retrain: enrolling N samples used to rebuild the whole LBPH
@@ -179,6 +190,8 @@ void FaceManagerDialog::startAutoCapture() {
     progress_bar_->setValue(0);
     progress_bar_->setVisible(true);
     auto_cap_btn_->setEnabled(false);
+    name_input_->setEnabled(false);
+    samples_spin_->setEnabled(false);
     status_lbl_->setText(QString("Capturing 0 / %1 samples…").arg(capture_target_));
     capture_timer_->start();
 }
@@ -197,11 +210,19 @@ void FaceManagerDialog::autoCaptureTick() {
     std::string msg;
     bool ok = recognizer_->enrollFromFrame(name.toStdString(), frame, msg);
     if (ok) {
+        capture_failures_ = 0;
         capture_count_++;
         progress_bar_->setValue(capture_count_);
         status_lbl_->setText(QString("Captured %1 / %2 samples…")
                                  .arg(capture_count_).arg(capture_target_));
         refreshPreview();
+    } else if (++capture_failures_ >= 10) {
+        // Previously this retried forever when no face was visible, with the
+        // button disabled and no way to cancel.
+        status_lbl_->setStyleSheet("color: #fbbf24; font-size: 11px;");
+        status_lbl_->setText("⚠ No face captured after 10 tries — adjust the camera or lighting.");
+        stopAutoCapture(false);
+        return;
     }
     if (capture_count_ >= capture_target_) stopAutoCapture(true);
 }
@@ -210,6 +231,9 @@ void FaceManagerDialog::stopAutoCapture(bool success) {
     capture_timer_->stop();
     capturing_ = false;
     auto_cap_btn_->setEnabled(true);
+    name_input_->setEnabled(true);
+    samples_spin_->setEnabled(true);
+    progress_bar_->setVisible(false);
     // One retrain for the whole burst.
     recognizer_->deferRetrain(false);
     if (success) {

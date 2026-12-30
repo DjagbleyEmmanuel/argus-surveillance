@@ -3,11 +3,44 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QStandardPaths>
+#include <QString>
 
 #include <cstdlib>
 #include <string>
 
 namespace core {
+
+// Root folder for clips + snapshots. A package launched from a desktop icon
+// has an undefined working directory, so the old cwd-relative "recordings/"
+// scattered media wherever the launcher happened to start. Resolution:
+//   1. $ARGUS_MEDIA_DIR
+//   2. the historical cwd-relative folders, if they already exist (so old
+//      recordings stay visible after the upgrade)
+//   3. <Movies>/Argus
+inline QString defaultMediaRoot() {
+    const char* env = std::getenv("ARGUS_MEDIA_DIR");
+    if (env && *env) return QString::fromLocal8Bit(env);
+    // Historical cwd-relative folders first (so old recordings stay visible),
+    // then the home folder: a desktop launcher starts the app with cwd=$HOME,
+    // which is where those clips actually ended up.
+    if (QDir(QStringLiteral("recordings")).exists() ||
+        QDir(QStringLiteral("snapshots")).exists())
+        return QDir::currentPath();
+    if (QDir(QDir::homePath() + QStringLiteral("/recordings")).exists() ||
+        QDir(QDir::homePath() + QStringLiteral("/snapshots")).exists())
+        return QDir::homePath();
+    const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    return (movies.isEmpty() ? QDir::homePath() : movies) + QStringLiteral("/Argus");
+}
+
+inline QString recordingsDir(const QString& root) {
+    return QDir(root).filePath(QStringLiteral("recordings"));
+}
+
+inline QString snapshotsDir(const QString& root) {
+    return QDir(root).filePath(QStringLiteral("snapshots"));
+}
 
 // Runtime models directory. Search order:
 //   1. $ARGUS_ASSETS_DIR environment override

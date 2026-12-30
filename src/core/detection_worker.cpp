@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
+
+#include <QDebug>
 
 namespace core {
 
@@ -30,15 +33,33 @@ void DetectionWorker::start() {
     // No HumanDetector here on purpose: HOG + CascadeClassifier are not
     // thread-safe, so each side thread owns its own instance (see hogLoop).
     // Building a throwaway one here just re-read the cascade file per camera.
-    if (recording_enabled_)
-        recorder_ = std::make_unique<Recorder>(camera_->name());
+    if (recording_enabled_) {
+        std::lock_guard<std::mutex> lock(rec_mutex_);
+        recorder_ = std::make_shared<Recorder>(camera_->name(), recording_dir_);
+    }
 
-    main_thread_ = std::thread(&DetectionWorker::mainLoop, this);
-    hog_thread_ = std::thread(&DetectionWorker::hogLoop, this);
-    yolo_thread_ = std::thread(&DetectionWorker::yoloLoop, this);
-    face_thread_ = std::thread(&DetectionWorker::faceLoop, this);
+    // A C++ exception escaping a std::thread entry point calls
+    // std::terminate(). Individual stages can throw (cv::resize with a 0 size,
+    // cvtColor on an unexpected channel count, blobFromImage on a bad input),
+    // so every worker thread is guarded here instead of hoping each stage is
+    // exception-free.
+    auto guard = [](const char* name, std::function<void()> fn) {
+        return [name, fn = std::move(fn)] {
+            try {
+                fn();
+            } catch (const std::exception& e) {
+                qWarning("DetectionWorker %s thread stopped: %s", name, e.what());
+            } catch (...) {
+                qWarning("DetectionWorker %s thread stopped: unknown exception", name);
+            }
+        };
+    };
+
+    main_thread_ = std::thread(guard("main", [this] { mainLoop(); }));
+    hog_thread_ = std::thread(guard("hog", [this] { hogLoop(); }));
+    yolo_thread_ = std::thread(guard("yolo", [this] { yoloLoop(); }));
+    face_thread_ = std::thread(guard("face", [this] { faceLoop(); }));
 }
-
 void DetectionWorker::stop() {
     running_ = false;
     stop_event_ = true;
@@ -211,15 +232,34 @@ void DetectionWorker::mainLoop() {
 
         // recording
         bool is_recording = false, is_paused = false;
+        std::shared_ptr<Recorder> rec;
         {
             std::lock_guard<std::mutex> lock(rec_mutex_);
-            if (recording_enabled_ && recorder_) {
-                bool any_event = !motion_boxes.empty() || !human_boxes.empty() ||
-                                 !face_boxes.empty() || !object_boxes.empty();
-                recorder_->writeFrame(frame, any_event);
-                is_recording = recorder_->isRecording();
-                is_paused = recorder_->isPaused();
+            if (recording_enabled_ && recorder_) rec = recorder_;
+        }
+        if (rec) {
+            // Deliberately outside rec_mutex_: writeFrame can open a codec,
+            // probe PulseAudio and (on clip end) wait for the mux. Holding the
+            // lock across that froze the GUI's isRecording()/isPaused() calls.
+            // A manual arm records continuously; detection events still keep
+            // the clip alive when recording is not armed.
+            const bool any_event = recording_enabled_.load() ||
+                                   !motion_boxes.empty() || !human_boxes.empty() ||
+                                   !face_boxes.empty() || !object_boxes.empty();
+            rec->writeFrame(frame, any_event, camera_->fps());
+            is_recording = rec->isRecording();
+            is_paused = rec->isPaused();
+        }
+        // Reap on this thread when recording was disarmed: Recorder owns a
+        // QProcess created here, and stop() joins the writer (possibly an
+        // ffmpeg mux). The GUI only flips recording_enabled_.
+        if (!recording_enabled_.load()) {
+            std::shared_ptr<Recorder> dead;
+            {
+                std::lock_guard<std::mutex> lock(rec_mutex_);
+                dead = std::move(recorder_);
             }
+            if (dead) dead->stop();
         }
 
         DetectionResult result;
@@ -244,6 +284,15 @@ void DetectionWorker::mainLoop() {
             result_ = std::move(result);  // overwrite oldest (ring of 1 latest)
         }
     }
+
+    // Leave no recorder behind: its audio QProcess belongs to this thread, so
+    // it must be finalised here, not by the GUI after joining us.
+    std::shared_ptr<Recorder> last;
+    {
+        std::lock_guard<std::mutex> lock(rec_mutex_);
+        last = std::move(recorder_);
+    }
+    if (last) last->stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +497,11 @@ std::optional<DetectionResult> DetectionWorker::getResult() {
     return out;
 }
 
+void DetectionWorker::setRecordingDir(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(rec_mutex_);
+    if (!dir.empty()) recording_dir_ = dir;
+}
+
 void DetectionWorker::updateSettings(bool motion, bool human, bool face, bool objects,
                                      bool recording, int threshold) {
     motion_enabled_ = motion;
@@ -461,16 +515,14 @@ void DetectionWorker::updateSettings(bool motion, bool human, bool face, bool ob
         std::lock_guard<std::mutex> lock(rec_mutex_);
         recording_enabled_ = recording;
         if (recording && !recorder_) {
-            recorder_ = std::make_unique<Recorder>(camera_->name());
-        } else if (!recording && recorder_) {
-            recorder_->stop();
-            recorder_.reset();
+            recorder_ = std::make_shared<Recorder>(camera_->name(), recording_dir_);
         }
+        // Disarming is reaped by the main loop, on the thread that owns the
+        // recorder's audio process; stop() here would block the GUI.
     }
 }
 
-void DetectionWorker::updateNightVision(bool night_vision, const std::string& light_mode) {
-    night_vision_ = night_vision;
+void DetectionWorker::updateNightVision(bool night_vision, const std::string& light_mode) {    night_vision_ = night_vision;
     int m = 0;  // auto
     if (light_mode == "day") m = 1;
     else if (light_mode == "night") m = 2;
@@ -478,31 +530,40 @@ void DetectionWorker::updateNightVision(bool night_vision, const std::string& li
 }
 
 void DetectionWorker::stopRecording() {
-    std::lock_guard<std::mutex> lock(rec_mutex_);
-    if (recorder_) {
-        recorder_->stopRecording();
-        recording_enabled_ = false;
-    }
+    // Disarm only: the main loop owns the recorder (and its QProcess) and
+    // finalises the clip on its own thread.
+    recording_enabled_ = false;
 }
 
 void DetectionWorker::togglePause() {
-    std::lock_guard<std::mutex> lock(rec_mutex_);
-    if (recorder_) {
-        if (recorder_->isPaused())
-            recorder_->resume();
-        else
-            recorder_->pause();
+    std::shared_ptr<Recorder> rec;
+    {
+        std::lock_guard<std::mutex> lock(rec_mutex_);
+        rec = recorder_;
     }
+    if (!rec) return;
+    if (rec->isPaused())
+        rec->resume();
+    else
+        rec->pause();
 }
 
 bool DetectionWorker::isRecording() const {
-    std::lock_guard<std::mutex> lock(rec_mutex_);
-    return recorder_ && recorder_->isRecording();
+    std::shared_ptr<Recorder> rec;
+    {
+        std::lock_guard<std::mutex> lock(rec_mutex_);
+        rec = recorder_;
+    }
+    return rec && rec->isRecording();
 }
 
 bool DetectionWorker::isPaused() const {
-    std::lock_guard<std::mutex> lock(rec_mutex_);
-    return recorder_ && recorder_->isPaused();
+    std::shared_ptr<Recorder> rec;
+    {
+        std::lock_guard<std::mutex> lock(rec_mutex_);
+        rec = recorder_;
+    }
+    return rec && rec->isPaused();
 }
 
 }  // namespace core

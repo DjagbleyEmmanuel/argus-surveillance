@@ -30,10 +30,10 @@ namespace core {
 class Recorder {
 public:
     Recorder(std::string camera_name, std::string output_dir = "recordings",
-             int pre_sec = 2, int post_sec = 3);
+             int pre_sec = 2, int post_sec = 3, bool capture_audio = true);
     ~Recorder();
 
-    void writeFrame(const cv::Mat& frame, bool motion_detected = false);
+    void writeFrame(const cv::Mat& frame, bool motion_detected = false, double fps = 0.0);
     void stopRecording();
     void pause();
     void resume();
@@ -55,17 +55,24 @@ private:
         std::string video_tmp, audio_tmp, final, audio_fmt;
         int audio_rate = 0, audio_ch = 0;
         bool has_audio = false;
+        double pre_roll_seconds = 0.0;  // video written before the trigger
     };
 
     void writerLoop();
     void muxClip(Job& clip);
-    void startRecording(const cv::Mat& frame, double fps = 15.0);
+    void startRecording(const cv::Mat& frame);
 
     std::string camera_name_;
     std::string output_dir_;
     int pre_sec_, post_sec_;
+    bool capture_audio_ = true;
+    // Effective capture rate: drives the VideoWriter tag and the pre/post-roll
+    // frame counts (both used to assume 15/30 fps).
+    double fps_ = 15.0;
+    double pre_roll_seconds_ = 0.0;
 
     cv::VideoWriter writer_;         // producer side, only before it is handed off
+    cv::Size record_size_;           // actual clip size (may be downscaled)
     bool writer_open_ = false;
     std::string current_file_;
     std::string video_tmp_path_;
@@ -78,7 +85,7 @@ private:
 
     // audio capture state (producer thread, its sole owner)
     std::unique_ptr<QProcess> audio_capture_;
-    qint64 audio_capture_pid_ = 0;
+    std::atomic<qint64> audio_capture_pid_{0};
     std::string audio_fmt_;
     int audio_rate_ = 0, audio_ch_ = 0;
     bool audio_ok_ = false;

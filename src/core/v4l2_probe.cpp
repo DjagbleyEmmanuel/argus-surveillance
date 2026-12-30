@@ -5,10 +5,13 @@
 
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 namespace core {
@@ -220,16 +223,27 @@ std::vector<FormatInfo> listFormats(const std::string& device, bool only_capture
 std::vector<int> enumerateVideoNodes() {
     std::vector<int> nodes;
     QDir dir(QStringLiteral("/sys/class/video4linux"));
-    if (!dir.exists()) return nodes;
-
-    const auto entries =
-        dir.entryList({QStringLiteral("video*")}, QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QString& name : entries) {
+    if (dir.exists()) {
+        const auto entries =
+            dir.entryList({QStringLiteral("video*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString& name : entries) {
+            bool ok = false;
+            const int idx = name.mid(5).toInt(&ok);
+            if (ok && idx >= 0) nodes.push_back(idx);
+        }
+    }
+    // /dev scan as well: containers and unusual kernels may expose device
+    // nodes without sysfs, which is exactly the case the discovery fallback
+    // claimed to handle while returning nothing.
+    const auto devs = QDir(QStringLiteral("/dev"))
+                          .entryList({QStringLiteral("video*")}, QDir::System | QDir::Files);
+    for (const QString& name : devs) {
         bool ok = false;
         const int idx = name.mid(5).toInt(&ok);
         if (ok && idx >= 0) nodes.push_back(idx);
     }
     std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
     return nodes;
 }
 
@@ -242,6 +256,108 @@ std::vector<int> captureNodes() {
             nodes.push_back(idx);
     }
     return nodes;
+}
+
+bool probeStream(const std::string& device, int timeout_ms, std::string& why) {
+    why.clear();
+    Fd fd(device);
+    if (!fd) {
+        const int err = errno;
+        why = err == EBUSY ? "in use by another application"
+              : (err == EACCES || err == EPERM) ? "permission denied"
+                                               : std::strerror(err);
+        return false;
+    }
+
+    v4l2_capability cap {};
+    if (::ioctl(fd.get(), VIDIOC_QUERYCAP, &cap) != 0) {
+        why = "not a V4L2 device";
+        return false;
+    }
+    const unsigned caps =
+        (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+    if (!(caps & V4L2_CAP_VIDEO_CAPTURE)) {
+        why = "not a video capture node";
+        return false;
+    }
+
+    const auto buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4l2_format fmt {};
+    fmt.type = buf_type;
+    if (::ioctl(fd.get(), VIDIOC_G_FMT, &fmt) != 0) {
+        why = "cannot read the stream format";
+        return false;
+    }
+
+    v4l2_requestbuffers req {};
+    req.count = 1;
+    req.type = buf_type;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (::ioctl(fd.get(), VIDIOC_REQBUFS, &req) != 0) {
+        const int err = errno;
+        why = err == EBUSY ? "in use by another application" : std::strerror(err);
+        return false;
+    }
+
+    v4l2_buffer buf {};
+    buf.type = buf_type;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = 0;
+    void* mem = MAP_FAILED;
+    bool streaming = false;
+    auto cleanup = [&] {
+        if (streaming) {
+            int t = buf_type;
+            ::ioctl(fd.get(), VIDIOC_STREAMOFF, &t);
+        }
+        if (mem != MAP_FAILED) ::munmap(mem, buf.length);
+        v4l2_requestbuffers zero {};
+        zero.type = buf_type;
+        zero.memory = V4L2_MEMORY_MMAP;
+        ::ioctl(fd.get(), VIDIOC_REQBUFS, &zero);
+    };
+
+    if (::ioctl(fd.get(), VIDIOC_QUERYBUF, &buf) != 0) {
+        why = std::strerror(errno);
+        cleanup();
+        return false;
+    }
+    mem = ::mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), buf.m.offset);
+    if (mem == MAP_FAILED) {
+        why = "cannot map the capture buffer";
+        cleanup();
+        return false;
+    }
+    if (::ioctl(fd.get(), VIDIOC_QBUF, &buf) != 0) {
+        why = std::strerror(errno);
+        cleanup();
+        return false;
+    }
+    int t = buf_type;
+    if (::ioctl(fd.get(), VIDIOC_STREAMON, &t) != 0) {
+        const int err = errno;
+        why = err == EBUSY ? "in use by another application" : std::strerror(err);
+        cleanup();
+        return false;
+    }
+    streaming = true;
+
+    pollfd pfd {fd.get(), POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    bool ok = false;
+    if (pr > 0) {
+        if (::ioctl(fd.get(), VIDIOC_DQBUF, &buf) == 0) {
+            ok = true;
+        } else {
+            why = std::string("no frame: ") + std::strerror(errno);
+        }
+    } else if (pr == 0) {
+        why = "no frame within timeout (device error or in use)";
+    } else {
+        why = std::strerror(errno);
+    }
+    cleanup();
+    return ok;
 }
 
 std::string sysName(int index) {

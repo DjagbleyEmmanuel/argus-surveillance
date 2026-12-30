@@ -15,6 +15,14 @@
 
 #include "core/camera.h"
 
+class QLabel;
+class QTabWidget;
+class QTimer;
+
+namespace core {
+class PhoneCameraServer;
+}
+
 namespace ui {
 
 // Background USB re-scan so the GUI never blocks on sequential v4l2-ctl probes.
@@ -94,7 +102,9 @@ class AddCameraDialog : public QDialog {
 public:
     explicit AddCameraDialog(std::vector<core::UsbCamera> usb_cameras = {},
                              std::set<int> exclude_indices = {},
-                             QWidget* parent = nullptr);
+                             QWidget* parent = nullptr,
+                             core::PhoneCameraServer* phone_server = nullptr,
+                             int initial_tab = 0);
 
     struct Result {
         std::string name;
@@ -111,18 +121,34 @@ private slots:
 
 private:
     void populateList(const std::vector<core::UsbCamera>& cams);
+    void buildPhoneTab(QTabWidget* tabs);
+    void buildGo2rtcTab(QTabWidget* tabs);
+    void refreshGo2rtc();
+    void refreshPhoneInfo();
+    void newPhoneLink();
+    void updatePhoneLink();
 
     std::vector<core::UsbCamera> usb_cameras_;
     std::set<int> exclude_indices_;
     std::optional<Result> result_;
 
     QListWidget* usb_list_ = nullptr;
+    QListWidget* go2rtc_list_ = nullptr;
     QLineEdit* url_input_ = nullptr;
     QLineEdit* name_input_ = nullptr;
     QComboBox* type_combo_ = nullptr;
     QComboBox* pixel_combo_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
     UsbScanWorker* scan_thread_ = nullptr;
+
+    core::PhoneCameraServer* phone_server_ = nullptr;
+    QString phone_sid_;
+    QStringList phone_known_sids_;
+    QComboBox* phone_existing_ = nullptr;
+    QLineEdit* phone_url_ = nullptr;
+    QLabel* phone_qr_ = nullptr;
+    QLabel* phone_status_ = nullptr;
+    QTimer* phone_timer_ = nullptr;
 };
 
 }  // namespace ui

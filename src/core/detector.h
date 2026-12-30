@@ -2,6 +2,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include <atomic>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -41,8 +42,9 @@ public:
     bool motionDetected() const { return motion_detected_; }
     // Minimum foreground pixel count (at process resolution) for the frame to
     // count as "motion". This is the GUI Motion Sensitivity slider, in px.
-    void setThreshold(int t) { threshold_ = t > 0 ? t : 1; }
-    int threshold() const { return threshold_; }
+    // Atomic: written by the GUI slider, read by the worker thread.
+    void setThreshold(int t) { threshold_.store(t > 0 ? t : 1); }
+    int threshold() const { return threshold_.load(); }
 
     // Sci-Fi corner-bracket reticle + crosshair + label tag (draws in place).
     static void drawTacticalBox(cv::Mat& frame, int x, int y, int w, int h,
@@ -50,7 +52,7 @@ public:
                                 float conf = 0.0f);
 
 private:
-    int threshold_;
+    std::atomic<int> threshold_{5000};
     int min_area_;
     int process_width_;
     int frame_count_ = 0;

@@ -34,7 +34,14 @@ void MotionDetector::detect(const cv::Mat& frame) {
     }
 
     cv::Mat gray;
-    cv::cvtColor(proc_frame, gray, cv::COLOR_BGR2GRAY);
+    // USB formats can deliver 1-channel (GREY) or 4-channel frames; BGR2GRAY
+    // throws on those and the exception used to escape the worker thread.
+    if (proc_frame.channels() == 1)
+        gray = proc_frame;
+    else if (proc_frame.channels() == 4)
+        cv::cvtColor(proc_frame, gray, cv::COLOR_BGRA2GRAY);
+    else
+        cv::cvtColor(proc_frame, gray, cv::COLOR_BGR2GRAY);
     // INTER_AREA above is a proper box filter; the blur that used to paper over
     // INTER_NEAREST blockiness is now unnecessary, so keep it light.
     cv::GaussianBlur(gray, gray, cv::Size(5, 5), 0);
@@ -54,7 +61,7 @@ void MotionDetector::detect(const cv::Mat& frame) {
     // into the detector and then ignored, so dragging it silently did nothing.
     // Gate on it before the (comparatively costly) contour extraction.
     const double inv_scale_sq = inv_scale * inv_scale;
-    const double scaled_threshold = threshold_ / inv_scale_sq;
+    const double scaled_threshold = threshold_.load() / inv_scale_sq;
     if (cv::countNonZero(fg_mask) < scaled_threshold) return;
 
     std::vector<std::vector<cv::Point>> contours;
@@ -246,12 +253,22 @@ std::vector<Problem> ProblemDetector::checkFrame(const cv::Mat& frame) {
 
     cv::Mat small = frame;
     if (frame.cols > 320) {
-        int nh = static_cast<int>(frame.rows * 160.0 / frame.cols);
+        // Clamp: an extreme aspect ratio rounds to 0 and cv::resize throws.
+        int nh = std::max(1, static_cast<int>(frame.rows * 160.0 / frame.cols));
         cv::resize(frame, small, cv::Size(160, nh), 0, 0, cv::INTER_NEAREST);
     }
 
     cv::Mat gray;
-    cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+    try {
+        if (small.channels() == 1)
+            gray = small;
+        else if (small.channels() == 4)
+            cv::cvtColor(small, gray, cv::COLOR_BGRA2GRAY);
+        else
+            cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+    } catch (...) {
+        return problems;
+    }
     double mean_brightness = cv::mean(gray)[0];
 
     if (mean_brightness < 12)

@@ -12,6 +12,28 @@
 
 namespace core {
 
+namespace {
+
+// A person name becomes a directory under faces_dir_, and deletePerson()
+// removes it recursively. Only path separators and control bytes are
+// neutralised plus the "."/".." components: with raw input, "../../x" could
+// delete anything the user can write.
+std::string safePersonName(const std::string& name) {
+    std::string clean;
+    clean.reserve(name.size());
+    for (char c : name) {
+        const auto u = static_cast<unsigned char>(c);
+        if (c == ' ' || c == '/' || c == '\\')
+            clean += '_';
+        else if (u >= 0x20 && u != 0x7F)
+            clean += c;
+    }
+    if (clean == "." || clean == "..") clean.clear();
+    return clean;
+}
+
+}  // namespace
+
 FaceRecognizer::FaceRecognizer(std::string faces_dir) : faces_dir_(std::move(faces_dir)) {
     QDir().mkpath(QString::fromStdString(faces_dir_));
     initCascade();
@@ -195,8 +217,7 @@ std::vector<DetectedObject> FaceRecognizer::recognizeFaces(const cv::Mat& frame,
 
 bool FaceRecognizer::enrollFace(const std::string& name, const cv::Mat& face_bgr) {
     if (face_bgr.empty()) return false;
-    std::string clean;
-    for (char c : name) clean += (c == ' ') ? '_' : c;
+    const std::string clean = safePersonName(name);
     if (clean.empty()) return false;
 
     QDir person_dir(QString::fromStdString(faces_dir_ + "/" + clean));
@@ -278,10 +299,18 @@ bool FaceRecognizer::enrollFromFrame(const std::string& name, const cv::Mat& fra
 }
 
 bool FaceRecognizer::deletePerson(const std::string& name) {
-    std::string clean;
-    for (char c : name) clean += (c == ' ') ? '_' : c;
+    const std::string clean = safePersonName(name);
+    if (clean.empty()) return false;
     QDir person_dir(QString::fromStdString(faces_dir_ + "/" + clean));
     if (person_dir.exists()) {
+        // Belt and braces: even with a sanitised name, never remove anything
+        // outside the faces directory.
+        const QString base = QFileInfo(QString::fromStdString(faces_dir_))
+                                 .canonicalFilePath();
+        const QString target = person_dir.canonicalPath();
+        if (base.isEmpty() || target.isEmpty() ||
+            (target != base && !target.startsWith(base + QLatin1Char('/'))))
+            return false;
         if (!person_dir.removeRecursively()) return false;
         maybeRetrain();
         return true;
@@ -299,8 +328,8 @@ std::vector<std::string> FaceRecognizer::listEnrolled() {
 }
 
 int FaceRecognizer::sampleCount(const std::string& name) {
-    std::string clean;
-    for (char c : name) clean += (c == ' ') ? '_' : c;
+    const std::string clean = safePersonName(name);
+    if (clean.empty()) return 0;
     int count = 0;
     QDir person_dir(QString::fromStdString(faces_dir_ + "/" + clean));
     for (const QFileInfo& f : person_dir.entryInfoList(QDir::Files)) {

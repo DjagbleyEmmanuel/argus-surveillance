@@ -1,5 +1,6 @@
 #include "ui/recordings_dialog.h"
 
+#include "core/paths.h"
 #include "ui/media_player_dialog.h"
 
 #include <QDateTime>
@@ -53,8 +54,11 @@ QString formatSize(qint64 bytes) {
 
 }  // namespace
 
-RecordingsDialog::RecordingsDialog(QString output_dir, QString snapshot_dir, QWidget* parent)
-    : QDialog(parent), output_dir_(std::move(output_dir)), snapshot_dir_(std::move(snapshot_dir)) {
+RecordingsDialog::RecordingsDialog(QString media_root, QWidget* parent)
+    : QDialog(parent),
+      media_root_(std::move(media_root)),
+      output_dir_(core::recordingsDir(media_root_)),
+      snapshot_dir_(core::snapshotsDir(media_root_)) {
     setWindowTitle("Media & Snapshot Gallery");
     resize(920, 580);
     setMinimumSize(850, 480);
@@ -227,7 +231,7 @@ void RecordingsDialog::updateSummary() {
     }
     summary_label_->setText(
         QString("Folder: %1  |  Videos: %2  |  Snapshots: %3  |  Storage: %4 MB")
-            .arg(QFileInfo(output_dir_).fileName())
+            .arg(media_root_)
             .arg(video_list_->count())
             .arg(snap_list_->count())
             .arg(total / (1024.0 * 1024.0), 0, 'f', 1));
@@ -272,15 +276,14 @@ void RecordingsDialog::openFolder() {
 }
 
 void RecordingsDialog::chooseStorageDirectory() {
-    QString dir = QFileDialog::getExistingDirectory(this, "Select Storage Folder", output_dir_);
+    QString dir = QFileDialog::getExistingDirectory(this, "Select Storage Folder", media_root_);
     if (dir.isEmpty()) return;
-    output_dir_ = dir;
-    snapshot_dir_ = dir + "/snapshots";
+    media_root_ = dir;
+    output_dir_ = core::recordingsDir(media_root_);
+    snapshot_dir_ = core::snapshotsDir(media_root_);
     QDir().mkpath(output_dir_);
     QDir().mkpath(snapshot_dir_);
     refreshAll();
-    QMessageBox::information(this, "Storage Updated",
-                             QString("Storage path set to:\n%1").arg(dir));
 }
 
 }  // namespace ui

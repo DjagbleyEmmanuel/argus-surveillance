@@ -107,8 +107,14 @@ public:
     bool isOnline() const;   // ONLINE and frame received < 5s ago
     CameraStatus status() const { return status_.load(); }
     std::string statusString() const;
+    // Why the last open() failed ("" when it succeeded). Shown to the user
+    // instead of a generic "failed to connect".
+    const std::string& lastError() const { return last_error_; }
     double fps() const { return fps_.load(); }
-    std::pair<int, int> resolution() const { return resolution_; }
+    // Both are written by the capture/open thread and read by the GUI: the
+    // accessors return copies under meta_mutex_ (never a reference into a
+    // string that reconnect can re-assign mid-read).
+    std::pair<int, int> resolution() const;
     double uptime() const;
     // Frames dropped by the bounded capture ring (consumer couldn't keep up).
     long frameDrops() const { return frame_drops_.load(); }
@@ -119,7 +125,7 @@ public:
     const std::string& cameraId() const { return camera_id_; }
     const std::string& sourceUrl() const { return source_url_; }
     CameraType sourceType() const { return type_; }
-    const std::string& pixelFormat() const { return pixel_format_; }
+    std::string pixelFormat() const;
     const std::string& usbSysName() const { return usb_sys_name_; }
     const std::string& usbBusPath() const { return usb_bus_path_; }
 
@@ -137,6 +143,9 @@ public:
     int dynamicFrameratePref() const { return edf_pref_.load(); }
     // Query device support + real value; optionally re-apply the pref.
     void refreshDynamicFramerate(bool apply_pref);
+    // Cheap GUI-side request: the probe itself (v4l2-ctl child, up to 2 s) runs
+    // on the capture thread, never on the GUI thread.
+    void requestDynamicFramerateProbe() { edf_probe_requested_.store(true); }
 
     // ---- static discovery / identity (thread-safe, sequential probing) ----
     static std::vector<int> usbCaptureIndices();
@@ -164,6 +173,7 @@ private:
     // identity (filled at open time for USB)
     std::string usb_sys_name_;
     std::string usb_bus_path_;
+    std::string last_error_;
 
     // exposure_dynamic_framerate state (thread-safe; -1 = none/unknown)
     std::atomic<bool> edf_supported_{false};
@@ -172,11 +182,13 @@ private:
     // Support-probe backoff (monotonic seconds + consecutive misses). Without
     // it the per-camera UI timer would spawn a `v4l2-ctl` child every tick on
     // every model that lacks the control.
-    std::atomic<double> edf_next_probe_{0.0};
-    std::atomic<int> edf_probe_misses_{0};
+    std::atomic<bool> edf_probe_requested_{false};
 
     std::unique_ptr<cv::VideoCapture> cap_;
     mutable std::mutex cap_mutex_;
+    // Guards resolution_ / pixel_format_ only. Separate from cap_mutex_ so a
+    // GUI getter never waits behind a blocking capture read().
+    mutable std::mutex meta_mutex_;
 
     // reconfigure request queue (drained by captureLoop on its own thread)
     std::mutex cmd_mutex_;

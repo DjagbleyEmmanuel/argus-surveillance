@@ -70,6 +70,15 @@ struct Settings {
 
     std::vector<CameraConfig> cameras;
 
+    // Phone-camera receiver ports (loopback MJPEG + LAN HTTPS). Persisted so a
+    // saved phone feed's localhost URL survives a restart.
+    int phone_http_port = 8777;
+    int phone_https_port = 8778;
+
+    // Root folder for recorded clips and snapshots ("" = platform default,
+    // resolved through core::paths.h).
+    std::string media_dir;
+
     // Clamp everything into the range the UI/workers actually support. A
     // hand-edited or truncated settings file used to be able to push the app
     // into states no control could reach (0 fps timers, NaN thresholds,
@@ -98,6 +107,11 @@ struct Settings {
         clahe_tile = std::clamp(clahe_tile, 2, 16);
         if (light_mode != "auto" && light_mode != "day" && light_mode != "night")
             light_mode = "auto";
+        auto sane_port = [](int p, int fallback) {
+            return (p >= 1024 && p <= 65535) ? p : fallback;
+        };
+        phone_http_port = sane_port(phone_http_port, 8777);
+        phone_https_port = sane_port(phone_https_port, 8778);
         for (auto& c : cameras) {
             if (c.resolution_w < 0) c.resolution_w = 0;
             if (c.resolution_h < 0) c.resolution_h = 0;

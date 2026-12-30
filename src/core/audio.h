@@ -33,6 +33,10 @@ std::string defaultSourceName();
 // on probe failure or absence). Used to capture and mux the mic track.
 void sourceSpec(int* rate, int* channels, std::string* fmt);
 
+// Map a PulseAudio sample format (as reported by sourceSpec) to the ffmpeg
+// demuxer name used when muxing the recorded PCM track.
+std::string ffmpegFormat(const std::string& pulse_format);
+
 // Start a live mic->speaker loopback. Returns a module id (>0) or -1 on
 // failure.
 int startMonitor();
@@ -49,6 +53,14 @@ bool setSourceMute(bool mute);
 // still terminate it (best-effort — never rely on this for normal shutdown).
 void registerCapturePid(long pid);
 void unregisterCapturePid(long pid);
+
+// Play a remote source's audio (e.g. an RTSP camera stream) through the
+// default PulseAudio sink using an ffmpeg subprocess. Keyed by URL and
+// idempotent: calling start twice for the same URL is a no-op. GUI thread only.
+bool startRemotePlayback(const std::string& url);
+void stopRemotePlayback(const std::string& url);
+bool remotePlaybackActive(const std::string& url);
+void stopAllRemotePlayback();
 
 // Best-effort hard cleanup: unload every loopback this app loaded and
 // terminate any tracked capture. Idempotent; safe to call repeatedly.

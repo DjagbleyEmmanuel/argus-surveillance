@@ -1,6 +1,7 @@
 #include "core/audio.h"
 
 #include <QProcess>
+#include <QHash>
 #include <QStringList>
 
 #include <algorithm>
@@ -50,15 +51,18 @@ void doCleanup() {
         runPulse({QStringLiteral("unload-module"), QString::number(mid)});
     for (long pid : pids)
         ::kill(static_cast<pid_t>(pid), SIGTERM);
+    stopAllRemotePlayback();
 }
 
 void onExit() { doCleanup(); }
 
 extern "C" void onTermSignal(int sig) {
-    // Best-effort in a signal context: best we can do without destructors is
-    // tear down what we started before leaving for good.
-    doCleanup();
-    _exit(128 + sig);
+    // Async-signal-safe only: doCleanup() locks a mutex, allocates and starts
+    // QProcess children, any of which can deadlock or corrupt the heap if the
+    // signal interrupted it. Restore the default action and re-raise instead;
+    // the Qt handler in main() covers shutdown once the event loop exists.
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
 }
 
 // Cached once per process. This spawns a `pactl info` child (up to 2 s), and it
@@ -160,8 +164,11 @@ bool stopMonitor(int module_id) {
     const bool ok = runPulse({QStringLiteral("unload-module"),
                               QString::number(module_id)}) == 0;
     std::lock_guard<std::mutex> lk(g_reg_mutex);
-    g_monitors.erase(std::remove(g_monitors.begin(), g_monitors.end(), module_id),
-                     g_monitors.end());
+    // Keep a failed unload registered so exit cleanup can retry; erasing it
+    // here leaked the loopback module for good.
+    if (ok)
+        g_monitors.erase(std::remove(g_monitors.begin(), g_monitors.end(), module_id),
+                         g_monitors.end());
     return ok;
 }
 
@@ -178,6 +185,16 @@ void unregisterCapturePid(long pid) {
 }
 
 void cleanupAll() { doCleanup(); }
+
+// PulseAudio sample formats are not ffmpeg demuxer names: parec may report
+// float32le or s24-32le while ffmpeg only knows f32le/s32le. Using the Pulse
+// name for `-f` made the mux fail silently (video-only clips).
+std::string ffmpegFormat(const std::string& pulse_format) {
+    if (pulse_format == "float32le") return "f32le";
+    if (pulse_format == "s24-32le") return "s32le";
+    if (pulse_format == "float32be") return "f32be";
+    return pulse_format;
+}
 
 void installCleanupHandlers() {
     std::atexit(&onExit);
@@ -201,6 +218,74 @@ bool setSourceMute(bool mute) {
     return runPulse({QStringLiteral("set-source-mute"),
                      QStringLiteral("@DEFAULT_SOURCE@"),
                      mute ? QStringLiteral("1") : QStringLiteral("0")}) == 0;
+}
+
+// ---- remote audio playback (camera stream -> speakers) ---------------------
+// Argus reads video through OpenCV, which never carries audio, so camera sound
+// needs its own path: a small ffmpeg child per source that demuxes the stream,
+// decodes only the audio track and writes PCM to the default Pulse sink.
+
+namespace {
+QHash<QString, QProcess*> g_remote;
+}
+
+bool startRemotePlayback(const std::string& url) {
+    const QString key = QString::fromStdString(url);
+    if (key.isEmpty()) return false;
+    if (g_remote.contains(key)) return true;
+
+    auto* proc = new QProcess;
+    proc->setProgram(QStringLiteral("ffmpeg"));
+    proc->setArguments({
+        QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+        QStringLiteral("-rtsp_transport"), QStringLiteral("tcp"),
+        QStringLiteral("-i"), key,
+        QStringLiteral("-vn"),
+        QStringLiteral("-ac"), QStringLiteral("1"),
+        QStringLiteral("-ar"), QStringLiteral("48000"),
+        QStringLiteral("-f"), QStringLiteral("pulse"),
+        QStringLiteral("default"),
+    });
+    QObject::connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                     [key](int, QProcess::ExitStatus) {
+                         if (QProcess* p = g_remote.take(key)) p->deleteLater();
+                     });
+    g_remote.insert(key, proc);
+    proc->start();
+    if (!proc->waitForStarted(3000)) {
+        g_remote.remove(key);
+        delete proc;
+        return false;
+    }
+    return true;
+}
+
+void stopRemotePlayback(const std::string& url) {
+    if (QProcess* proc = g_remote.take(QString::fromStdString(url))) {
+        proc->terminate();
+        if (!proc->waitForFinished(1500)) {
+            proc->kill();
+            proc->waitForFinished(500);
+        }
+        delete proc;
+    }
+}
+
+bool remotePlaybackActive(const std::string& url) {
+    return g_remote.contains(QString::fromStdString(url));
+}
+
+void stopAllRemotePlayback() {
+    const auto procs = g_remote;
+    g_remote.clear();
+    for (QProcess* proc : procs) {
+        proc->terminate();
+        if (!proc->waitForFinished(800)) {
+            proc->kill();
+            proc->waitForFinished(300);
+        }
+        delete proc;
+    }
 }
 
 }  // namespace audio

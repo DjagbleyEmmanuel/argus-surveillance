@@ -43,6 +43,7 @@ private:
 
     int capture_count_ = 0;
     int capture_target_ = 5;
+    int capture_failures_ = 0;
     bool capturing_ = false;
 
     QLabel* preview_lbl_ = nullptr;

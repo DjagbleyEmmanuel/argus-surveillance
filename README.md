@@ -43,6 +43,7 @@ disable the matching feature when absent.
 | `DetectionWorker` | `core::DetectionWorker` | main + 3 side | `QThread`-less plain `std::thread` pipeline |
 | `DetectionResult` | `core::DetectionResult` | — | plain struct, moved (no per-frame copy) |
 | `Settings` | `core::Settings` | — | JSON at `~/.config/argus/settings.json`, deep-merge, atomic write |
+| — | `core::PhoneCameraServer` | GUI event loop | Wi-Fi/Bluetooth phone camera receiver: HTTPS capture page + JPEG upload, loopback MJPEG for `CameraSource` |
 | `CameraWidget` | `ui::CameraWidget` | GUI | `updateFrame()`, lighting/Night/scanlines/HUD, QSG-friendly paint |
 | `AddCameraDialog` | `ui::AddCameraDialog` | GUI | exclude active indices, background `QThread` USB scan |
 | `DetachedCameraWindow` | `ui::DetachedCameraWindow` | GUI | independent top-level window (never minimizes w/ main) |
@@ -125,6 +126,61 @@ Key invariants preserved from the Python build:
 - **Stable USB identity** via sysfs `name` + `/dev/v4l/by-path` so index changes don't break restores.
 - **No re-add of a live camera** — a single capture handle per device on this OpenCV build.
 - **Detached windows are parentless** `Qt::Window` so they survive main-window minimize.
+
+## Wireless phone camera
+
+Any smartphone with a browser can become a camera feed, over Wi-Fi or a
+Bluetooth-tethered network:
+
+1. **Cameras → 📱 Connect Phone Camera…** (`Ctrl+P`) opens the phone tab.
+2. Scan the QR code (or type the shown URL) on the phone. The phone must be on
+   the same network as this machine.
+3. Accept the self-signed certificate warning once, then tap **Start
+   Streaming** and allow camera access.
+
+What happens under the hood:
+
+- The receiver listens twice: **HTTPS on the LAN** (`0.0.0.0:8778`) for the
+  capture page and JPEG uploads, and **plain HTTP on loopback**
+  (`127.0.0.1:8777`) for the in-app MJPEG consumer. The phone page needs a
+  secure context because browsers only expose `getUserMedia()` over HTTPS; the
+  app's own consumer avoids TLS so OpenCV/FFmpeg does not have to trust a
+  self-signed certificate.
+- The phone encodes frames once (`canvas.toBlob('image/jpeg')`) and POSTs them
+  back-to-back (one request in flight; a slow link drops frames instead of
+  queueing them). The server never decodes or re-encodes: the JPEG is passed
+  through to the MJPEG stream, and `CameraSource` decodes it once in its normal
+  capture thread like any other HTTP camera.
+- Backpressure is by construction: each session keeps only the latest frame,
+  a stalled consumer is skipped when its socket buffer grows past 1 MB, and the
+  stream re-sends the last frame twice a second so the read timeout never kills
+  an idle-but-healthy feed.
+- The page always streams a fixed 1280×720 canvas: changing capture resolution
+  (or flipping between front/rear camera) renegotiates the phone's camera but
+  never changes the JPEG geometry mid-stream. A size change used to split the
+  desktop tile in two (the decoder kept the first frame's stride); the receiver
+  also resets the stream's consumers if any client ever does change size.
+- A torch button drives the phone's LED where the active camera exposes it
+  (rear cameras usually do, front cameras usually do not).
+- Ports are persisted (`phone_http_port` / `phone_https_port`) and a saved
+  phone feed's loopback URL is retargeted if the preferred port was taken.
+
+**Bluetooth:** video cannot run over Bluetooth itself (bandwidth is a few
+Mbit/s at best). What works is Bluetooth *tethering/PAN*: pair the phone and
+enable Bluetooth tethering, and the same page is reachable over the `bnep0`
+address the dialog lists. The receiver binds all interfaces, so nothing else
+is needed.
+
+Other devices that already expose a stream (IP cameras, apps like IP Webcam)
+can be added directly in the **MANUAL CONFIG** tab as RTSP or HTTP sources.
+
+## Media storage
+
+Clips and snapshots live under one media root (`recordings/` + `snapshots/`):
+`$ARGUS_MEDIA_DIR`, else the historical cwd/home folders if they already exist,
+else `~/Videos/Argus`. The gallery's **Change Storage Folder** now persists the
+choice to `settings.json` and redirects new clips, snapshots and the status-bar
+usage count immediately (it used to only relabel the dialog).
 
 ## Build
 

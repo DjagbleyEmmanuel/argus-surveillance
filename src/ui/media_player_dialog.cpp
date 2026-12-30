@@ -3,6 +3,7 @@
 #include <QAudioOutput>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QResizeEvent>
 #include <QPixmap>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -36,6 +37,19 @@ MediaPlayerDialog::MediaPlayerDialog(const QString& file_path, QWidget* parent)
         player_->setVideoOutput(video_widget_);
         player_->setSource(QUrl::fromLocalFile(file_path));
 
+        // A codec the backend cannot handle used to leave a silent black area.
+        error_label_ = new QLabel;
+        error_label_->setWordWrap(true);
+        error_label_->setStyleSheet("color:#f87171; font-weight:700; padding:4px 8px;");
+        error_label_->hide();
+        layout->addWidget(error_label_);
+        connect(player_, &QMediaPlayer::errorOccurred, this,
+                [this](QMediaPlayer::Error, const QString& err) {
+                    error_label_->setText("Playback error: " +
+                                          (err.isEmpty() ? QStringLiteral("unsupported codec?") : err));
+                    error_label_->show();
+                });
+
         auto* controls = new QHBoxLayout;
         play_btn_ = new QPushButton("⏸");
         play_btn_->setFixedWidth(56);
@@ -54,7 +68,15 @@ MediaPlayerDialog::MediaPlayerDialog(const QString& file_path, QWidget* parent)
         });
         connect(player_, &QMediaPlayer::positionChanged, this, &MediaPlayerDialog::onPositionChanged);
         connect(player_, &QMediaPlayer::durationChanged, this, &MediaPlayerDialog::onDurationChanged);
+        // Three seek paths, each needed: dragging, releasing, and clicking the
+        // groove (which only emits valueChanged). Click-to-seek did nothing
+        // before because only sliderMoved was wired.
         connect(seek_slider_, &QSlider::sliderMoved, player_, &QMediaPlayer::setPosition);
+        connect(seek_slider_, &QSlider::sliderReleased, this,
+                [this] { player_->setPosition(seek_slider_->value()); });
+        connect(seek_slider_, &QSlider::valueChanged, this, [this](int v) {
+            if (!seek_slider_->isSliderDown()) player_->setPosition(v);
+        });
 
         controls->addWidget(play_btn_);
         controls->addWidget(seek_slider_, 1);
@@ -66,9 +88,9 @@ MediaPlayerDialog::MediaPlayerDialog(const QString& file_path, QWidget* parent)
         image_label_ = new QLabel;
         image_label_->setAlignment(Qt::AlignCenter);
         image_label_->setStyleSheet("background: #020208;");
-        QPixmap pix(file_path);
-        if (!pix.isNull())
-            image_label_->setPixmap(pix.scaled(860, 560, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        image_pixmap_ = QPixmap(file_path);
+        if (!image_pixmap_.isNull())
+            scaleImage();
         else
             image_label_->setText("Could not load image.");
         layout->addWidget(image_label_, 1);
@@ -87,9 +109,12 @@ void MediaPlayerDialog::onPositionChanged(qint64 pos) {
     if (!seek_slider_ || !player_) return;
     qint64 dur = player_->duration();
     if (dur > 0) seek_slider_->setMaximum(static_cast<int>(dur));
-    seek_slider_->blockSignals(true);
-    seek_slider_->setValue(static_cast<int>(pos));
-    seek_slider_->blockSignals(false);
+    // Do not fight the user while they drag the handle.
+    if (!seek_slider_->isSliderDown()) {
+        seek_slider_->blockSignals(true);
+        seek_slider_->setValue(static_cast<int>(pos));
+        seek_slider_->blockSignals(false);
+    }
 
     auto fmt = [](qint64 ms) {
         return QTime(0, 0, 0, 0).addMSecs(static_cast<int>(ms)).toString("mm:ss");
@@ -99,6 +124,18 @@ void MediaPlayerDialog::onPositionChanged(qint64 pos) {
 
 void MediaPlayerDialog::onDurationChanged(qint64 duration) {
     if (seek_slider_) seek_slider_->setMaximum(static_cast<int>(duration));
+}
+
+void MediaPlayerDialog::scaleImage() {
+    if (!image_label_ || image_pixmap_.isNull()) return;
+    image_label_->setPixmap(image_pixmap_.scaled(image_label_->size(),
+                                                Qt::KeepAspectRatio,
+                                                Qt::SmoothTransformation));
+}
+
+void MediaPlayerDialog::resizeEvent(QResizeEvent* event) {
+    QDialog::resizeEvent(event);
+    scaleImage();
 }
 
 }  // namespace ui

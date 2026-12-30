@@ -12,6 +12,9 @@ namespace core {
 // model exposes a different subset of controls. The night-time control
 // `exposure_dynamic_framerate` does NOT exist on every camera, so capability
 // is probed per device at runtime and never assumed.
+//
+// Implemented with native VIDIOC_QUERYCTRL / G_CTRL / S_CTRL ioctls: no
+// v4l2-ctl subprocess, no multi-second timeouts on the GUI or capture thread.
 namespace v4l2ctl {
 
 inline constexpr const char* kExposureDynamicFramerate =
@@ -23,7 +26,7 @@ struct ControlInfo {
     int value = -1;    // current on-device value, if listed
 };
 
-// All controls via `v4l2-ctl -d DEV -l`. Returns false on device errors.
+// All controls via VIDIOC_QUERYCTRL/G_CTRL. Returns false on device errors.
 bool listControls(const std::string& device,
                   std::map<std::string, ControlInfo>& out);
 
@@ -35,9 +38,7 @@ bool controlSupported(const std::string& device, const std::string& name);
 std::optional<int> getControl(const std::string& device,
                               const std::string& name);
 
-// Apply the value. Primary path is v4l2-ctl; if it fails (EBUSY/EACCES while
-// streaming) a direct VIDIOC_S_CTRL ioctl with our own fd is used so the
-// control sticks while the camera is open.
+// Apply the value with VIDIOC_S_CTRL (extended controls as fallback).
 //  Returns: 0 = ok, -1 = unsupported / device error, 1 = device busy,
 //           2 = permission denied.
 int setControl(const std::string& device, const std::string& name, int value);

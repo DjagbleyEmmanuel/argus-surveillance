@@ -71,6 +71,10 @@ public:
     // CLAHE tunables (GUI sliders/checkboxes; applied on the worker thread).
     void updateClahe(double clip, int tile, bool denoise, bool gamma, bool desat);
 
+    // Where clips are written (absolute path). Must be set before a recorder is
+    // created; safe to change later for the next clip.
+    void setRecordingDir(const std::string& dir);
+
     // ---- recording control (thread-safe) ----
     void stopRecording();
     void togglePause();
@@ -135,11 +139,14 @@ private:
 
     // recorder guard (created/toggled by GUI, used by main loop)
     mutable std::mutex rec_mutex_;
+    std::string recording_dir_ = "recordings";
 
     // shared detectors
     std::unique_ptr<MotionDetector> motion_detector_;
     std::unique_ptr<ProblemDetector> problem_detector_;
-    std::unique_ptr<Recorder> recorder_;
+    // shared_ptr: the main loop keeps a local reference while using it, so the
+    // GUI can drop its own reference without destroying the recorder mid-write.
+    std::shared_ptr<Recorder> recorder_;
     std::shared_ptr<FaceRecognizer> face_recognizer_;
     std::shared_ptr<ObjectDetector> object_detector_;
 

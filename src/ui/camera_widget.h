@@ -13,6 +13,8 @@
 #include "core/camera.h"
 #include "core/detection_worker.h"
 
+class QNetworkAccessManager;
+
 namespace ui {
 
 class VideoCanvas;
@@ -65,6 +67,9 @@ public:
     // ---- actions ----
     void takeSnapshot();
 
+    // Folder for snapshot PNGs (absolute path from the persisted media root).
+    void setSnapshotDir(const QString& dir);
+
     // Latest raw frame (shared handle, cheap). Empty if no frame yet.
     cv::Mat latestFrame() const;
 
@@ -112,6 +117,8 @@ private:
     QComboBox* fmt_combo_ = nullptr;
     QLabel* fmt_label_ = nullptr;
     QLabel* footer_fps_ = nullptr;
+    QLabel* footer_res_ = nullptr;
+    QLabel* footer_info_ = nullptr;
     QLabel* perf_label_ = nullptr;
 
     // exposure_dynamic_framerate toggle state
@@ -119,6 +126,7 @@ private:
     int edf_value_ = -1;
     QTimer* edf_timer_ = nullptr;
     QTimer* health_timer_ = nullptr;
+    QTimer* mic_vol_timer_ = nullptr;
     bool online_shown_ = true;
 
     bool settings_open_ = false;
@@ -127,6 +135,8 @@ private:
     // skip redundant widget updates.
     QString footer_text_;
     QString perf_text_;
+    QString res_text_;
+    QString info_text_;
     bool recording_shown_ = false;
     bool paused_shown_ = false;
 
@@ -136,6 +146,15 @@ private:
     bool mic_enabled_ = false;
     int mic_volume_ = 20;
     void onMicToggled(bool enabled);
+
+    // PTZ via the local go2rtc motor API.
+    void ptzMove(int operation);
+    void ptzRefreshPosition();
+    void ptzRefreshPresets();
+    void ptzPresetRequest(const QByteArray& verb, const QString& name,
+                          bool thenRefreshPos);
+    class PtzPad* ptz_pad_ = nullptr;
+    QNetworkAccessManager* net_ = nullptr;
 };
 
 }  // namespace ui

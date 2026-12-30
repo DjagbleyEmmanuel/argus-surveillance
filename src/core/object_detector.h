@@ -3,6 +3,7 @@
 #include <opencv2/opencv.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,17 +35,19 @@ public:
     std::vector<DetectedObject> detect(const cv::Mat& frame);
 
     // ---- tuning ----
-    void setConfThreshold(float v) { conf_threshold_ = v; }
-    void setNmsThreshold(float v) { nms_threshold_ = v; }
-    void setInputSize(int v) { input_size_ = v; }
-    void setMinSizePercent(float v) { min_size_percent_ = v; }
-    void setDarkGate(float v) { dark_gate_ = v; }
+    // Atomic: slider handlers run on the GUI thread while every camera's yolo
+    // thread reads them inside detect().
+    void setConfThreshold(float v) { conf_threshold_.store(v); }
+    void setNmsThreshold(float v) { nms_threshold_.store(v); }
+    void setInputSize(int v) { input_size_.store(v); }
+    void setMinSizePercent(float v) { min_size_percent_.store(v); }
+    void setDarkGate(float v) { dark_gate_.store(v); }
 
-    float confThreshold() const { return conf_threshold_; }
-    float nmsThreshold() const { return nms_threshold_; }
-    int inputSize() const { return input_size_; }
-    float minSizePercent() const { return min_size_percent_; }
-    float darkGate() const { return dark_gate_; }
+    float confThreshold() const { return conf_threshold_.load(); }
+    float nmsThreshold() const { return nms_threshold_.load(); }
+    int inputSize() const { return input_size_.load(); }
+    float minSizePercent() const { return min_size_percent_.load(); }
+    float darkGate() const { return dark_gate_.load(); }
 
     bool isEnabled() const {
         // net_ is swapped wholesale by loadModel(); reading it unsynchronised
@@ -73,11 +76,11 @@ private:
     std::string model_name_ = "yolov4-tiny";
     std::string backend_name_ = "CPU";
 
-    float conf_threshold_;
-    float nms_threshold_;
-    int input_size_;
-    float min_size_percent_;
-    float dark_gate_;
+    std::atomic<float> conf_threshold_;
+    std::atomic<float> nms_threshold_;
+    std::atomic<int> input_size_;
+    std::atomic<float> min_size_percent_;
+    std::atomic<float> dark_gate_;
 
     std::atomic<bool> enabled_{false};
     bool is_bundled_ = true;
@@ -87,7 +90,8 @@ private:
         std::string label;
         int hits = 0, misses = 0;
     };
-    std::vector<StableEntry> stable_;
+    // Invalidates the per-thread stability trackers on a model swap.
+    std::atomic<uint64_t> generation_{0};
 };
 
 }  // namespace core

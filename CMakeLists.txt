@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(argus VERSION 1.6.0 LANGUAGES CXX)
+project(argus VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,7 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native")
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc video videoio imgcodecs dnn face objdetect)
 find_package(Threads REQUIRED)
 
@@ -31,7 +31,10 @@ qt_add_executable(argus
   src/core/recorder.cpp
   src/core/detection_worker.cpp
   src/core/settings.cpp
+  src/core/phone_server.cpp
   src/ui/camera_widget.cpp
+  src/ui/gamepad.cpp
+  src/ui/ptz_pad.cpp
   src/ui/add_camera_dialog.cpp
   src/ui/detached_camera_window.cpp
   src/ui/theme.cpp
@@ -46,6 +49,7 @@ target_link_libraries(argus PRIVATE
   Qt6::Widgets
   Qt6::Multimedia
   Qt6::MultimediaWidgets
+  Qt6::Network
   ${OpenCV_LIBS}
   Threads::Threads
 )

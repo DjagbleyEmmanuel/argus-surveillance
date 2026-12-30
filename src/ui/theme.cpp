@@ -190,6 +190,42 @@ QScrollBar:vertical { background: %1; width: 6px; margin: 0; border-radius: 3px;
 QScrollBar::handle:vertical { background: %7; min-height: 24px; border-radius: 3px; }
 QScrollBar::handle:vertical:hover { background: %4; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: %1; height: 6px; margin: 0; border-radius: 3px; }
+QScrollBar::handle:horizontal { background: %7; min-width: 24px; border-radius: 3px; }
+QScrollBar::handle:horizontal:hover { background: %4; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+
+QTabWidget::pane {
+    border: 1px solid %7;
+    border-radius: 10px;
+    background: %2;
+    top: -1px;
+}
+QTabBar::tab {
+    background: %1;
+    color: %6;
+    border: 1px solid %7;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 7px 14px;
+    margin-right: 3px;
+    font-weight: 700;
+    font-size: 11px;
+}
+QTabBar::tab:selected { background: %10; color: %4; border-color: %4; }
+QTabBar::tab:hover { color: %8; }
+
+QProgressBar {
+    background: %1;
+    border: 1px solid %7;
+    border-radius: 6px;
+    text-align: center;
+    color: %8;
+    font-size: 10px;
+    font-weight: 700;
+}
+QProgressBar::chunk { background: %4; border-radius: 5px; }
 
 QListWidget, QTreeWidget, QTableWidget {
     background-color: %2;

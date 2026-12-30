@@ -164,24 +164,49 @@ int main(int argc, char* argv[]) {
         // Wait for a real feed rather than a fixed delay: the USB discovery
         // scan plus the device open takes several seconds on a multi-camera
         // host, so the old fixed 3.5 s almost always tested an empty grid.
-        auto* tries = new std::atomic<int>(0);
-        QTimer::singleShot(500, [&] {
-            auto tick = std::make_shared<std::function<void()>>();
-            *tick = [&, tick] {
+        auto tries = std::make_shared<std::atomic<int>>(0);
+        QTimer::singleShot(500, &window, [&window, &app, tries] {
+            // Raw self-reference instead of a shared_ptr captured by its own
+            // std::function: that cycle leaked both the closure and the counter
+            // on every run.
+            auto* tick = new std::function<void()>;
+            *tick = [&window, &app, tries, tick] {
                 const int rc = window.selftestCanvas();
                 if (rc != 0 && ++*tries < 200) {  // up to ~50 s for slow hosts
-                    QTimer::singleShot(250, *tick);  // feeds still connecting
-                    return;
+                    QTimer::singleShot(250, &window, [tick] { (*tick)(); });
+                    return;  // feeds still connecting
                 }
                 qInfo("SELFTEST-CANVAS: rc=%d", rc);
                 window.close();
                 app.quit();
+                delete tick;
             };
             (*tick)();
         });
     }
 
+    if (app.arguments().contains("--selftest-record")) {
+        QTimer::singleShot(500, &window, [&window, &app] {
+            const int rc = window.selftestRecord();
+            qInfo("SELFTEST-RECORD: rc=%d", rc);
+            window.close();
+            app.quit();
+        });
+    }
+
+    if (app.arguments().contains("--selftest-theme")) {
+        QTimer::singleShot(500, &window, [&window, &app] {
+            const int rc = window.selftestTheme();
+            qInfo("SELFTEST-THEME: rc=%d", rc);
+            window.close();
+            app.quit();
+        });
+    }
+
     const int rc = app.exec();
     window.close();  // idempotent: flushes settings if quit came from elsewhere
+    // Run the Pulse cleanup while Qt is still alive: the atexit fallback fires
+    // after QApplication is destroyed, where QProcess is no longer safe.
+    core::audio::cleanupAll();
     return rc;
 }

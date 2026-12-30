@@ -1,122 +1,168 @@
 #include "core/v4l2_ctl.h"
 
-#include <QByteArray>
-#include <QProcess>
-#include <QStringList>
-
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <regex>
+#include <cctype>
+#include <cstring>
+#include <cstdint>
 
 namespace core {
 namespace v4l2ctl {
 
-// Run v4l2-ctl; returns its exit code (-1 on timeout / failure to launch).
-static int runV4l2Ctl(const QStringList& args, QString* out, QString* err,
-                      int timeout_ms = 2000) {
-    QProcess p;
-    p.start(QStringLiteral("v4l2-ctl"), args);
-    if (!p.waitForFinished(timeout_ms)) {
-        p.kill();
-        p.waitForFinished(500);
-        return -1;
+namespace {
+
+// Drivers return human names ("Exposure, Dynamic Framerate") while the rest of
+// the app uses v4l2-ctl's canonical form ("exposure_dynamic_framerate"). Lower-
+// case, non-alphanumerics to '_', collapsed and trimmed.
+std::string normalizeControlName(const std::string& raw) {
+    std::string out;
+    bool last_sep = false;
+    for (char ch : raw) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (std::isalnum(c)) {
+            out += static_cast<char>(std::tolower(c));
+            last_sep = false;
+        } else if (!last_sep && !out.empty()) {
+            out += '_';
+            last_sep = true;
+        }
     }
-    if (out) *out = QString::fromLocal8Bit(p.readAllStandardOutput());
-    if (err) *err = QString::fromLocal8Bit(p.readAllStandardError());
-    return p.exitCode();
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out;
 }
+
+// Control ioctls work on a second fd while the camera is streaming. Read-write
+// is preferred (S_CTRL needs it); a read-only fd still answers QUERY/G_CTRL.
+int openDevice(const std::string& device, bool writable) {
+    int fd = -1;
+    if (writable) fd = ::open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) fd = ::open(device.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    return fd;
+}
+
+const char* typeName(uint32_t type) {
+    switch (type) {
+        case V4L2_CTRL_TYPE_INTEGER: return "int";
+        case V4L2_CTRL_TYPE_BOOLEAN: return "bool";
+        case V4L2_CTRL_TYPE_MENU:
+        case V4L2_CTRL_TYPE_INTEGER_MENU: return "menu";
+        case V4L2_CTRL_TYPE_BUTTON: return "button";
+        case V4L2_CTRL_TYPE_BITMASK: return "bitmask";
+        case V4L2_CTRL_TYPE_STRING: return "string";
+        default: return "other";
+    }
+}
+
+// Walks the driver's control list through VIDIOC_QUERYCTRL. Calls fn once per
+// enabled control; stops at the first error (EINVAL after the last control).
+template <typename Fn>
+void forEachControl(int fd, Fn&& fn) {
+    v4l2_queryctrl qc {};
+    qc.id = V4L2_CTRL_FLAG_NEXT_CTRL;
+    uint32_t last = 0;
+    while (::ioctl(fd, VIDIOC_QUERYCTRL, &qc) == 0) {
+        if (qc.id <= last) break;  // misbehaving driver would loop forever
+        last = qc.id;
+        if (!(qc.flags & V4L2_CTRL_FLAG_DISABLED)) fn(qc);
+        qc.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+    }
+}
+
+int findControlId(int fd, const std::string& name, uint32_t* type = nullptr) {
+    int id = -1;
+    const std::string want = normalizeControlName(name);
+    forEachControl(fd, [&](const v4l2_queryctrl& qc) {
+        if (id >= 0) return;
+        if (want == normalizeControlName(reinterpret_cast<const char*>(qc.name))) {
+            id = static_cast<int>(qc.id);
+            if (type) *type = qc.type;
+        }
+    });
+    return id;
+}
+
+}  // namespace
 
 bool listControls(const std::string& device,
                   std::map<std::string, ControlInfo>& out) {
     out.clear();
-    QString so, se;
-    if (runV4l2Ctl({QStringLiteral("-d"), QString::fromStdString(device),
-                    QStringLiteral("-l")}, &so, &se) != 0) {
-        return false;
-    }
-    const std::string text = (so + se).toStdString();
-    // e.g. "     exposure_dynamic_framerate 0x009a0903 (bool)   : default=0 value=1"
-    std::regex name_re(R"(\s*([a-zA-Z0-9_]+)\s+(0x[0-9a-fA-F]+)\s+\(([^)]+)\))");
-    std::regex val_re(R"(value=(-?\d+))");
-    std::smatch m;
-    auto it = text.cbegin();
-    while (std::regex_search(it, text.cend(), m, name_re)) {
+    const int fd = openDevice(device, false);
+    if (fd < 0) return false;
+    forEachControl(fd, [&](const v4l2_queryctrl& qc) {
         ControlInfo ci;
-        ci.id = static_cast<int>(std::stoul(m[2].str(), nullptr, 16));
-        ci.type = m[3].str();
-        const auto& pre = m.prefix();
-        const auto& post = m.suffix();
-        // value may precede or follow the id within the line; scan the whole line
-        const std::string line = pre.str() + m.str() + post.str();
-        std::smatch vm;
-        if (std::regex_search(line, vm, val_re)) {
-            ci.value = std::stoi(vm[1].str());
-        }
-        out[m[1].str()] = ci;
-        it = m[0].second;
-    }
-    return true;
+        ci.id = static_cast<int>(qc.id);
+        ci.type = typeName(qc.type);
+        v4l2_control ctl {};
+        ctl.id = qc.id;
+        if (::ioctl(fd, VIDIOC_G_CTRL, &ctl) == 0) ci.value = ctl.value;
+        out[normalizeControlName(reinterpret_cast<const char*>(qc.name))] = ci;
+    });
+    ::close(fd);
+    return !out.empty();
 }
 
 bool controlSupported(const std::string& device, const std::string& name) {
-    std::map<std::string, ControlInfo> ctrls;
-    if (!listControls(device, ctrls)) return false;
-    return ctrls.find(name) != ctrls.end();
+    const int fd = openDevice(device, false);
+    if (fd < 0) return false;
+    const bool found = findControlId(fd, name) >= 0;
+    ::close(fd);
+    return found;
 }
 
 std::optional<int> getControl(const std::string& device,
                               const std::string& name) {
-    QString so, se;
-    if (runV4l2Ctl({QStringLiteral("-d"), QString::fromStdString(device),
-                    QStringLiteral("--get-ctrl"), QString::fromStdString(name)},
-                   &so, &se) != 0) {
+    const int fd = openDevice(device, false);
+    if (fd < 0) return std::nullopt;
+    const int id = findControlId(fd, name);
+    if (id < 0) {
+        ::close(fd);
         return std::nullopt;
     }
-    const QString combined = so + se;
-    if (combined.contains(QStringLiteral("unknown control"), Qt::CaseInsensitive))
-        return std::nullopt;
-    const int pos = combined.lastIndexOf(QLatin1Char(':'));
-    if (pos < 0) return std::nullopt;
-    bool ok = false;
-    const int v = combined.mid(pos + 1).trimmed().toInt(&ok);
-    if (!ok) return std::nullopt;
-    return std::optional<int>(v);
+    v4l2_control ctl {};
+    ctl.id = static_cast<__u32>(id);
+    const int rc = ::ioctl(fd, VIDIOC_G_CTRL, &ctl);
+    ::close(fd);
+    if (rc != 0) return std::nullopt;
+    return std::optional<int>(ctl.value);
 }
 
 int setControl(const std::string& device, const std::string& name, int value) {
-    QString so, se;
-    const int rc = runV4l2Ctl(
-        {QStringLiteral("-d"), QString::fromStdString(device),
-         QStringLiteral("-c"),
-         QString::fromStdString(name) + QLatin1Char('=') + QString::number(value)},
-        &so, &se);
-    if (rc == 0) return 0;
-
-    // Fallback: raw VIDIOC_S_CTRL ioctl with our own fd — many UVC controls
-    // are settable while streaming even when v4l2-ctl reports EBUSY.
-    int id = -1;
-    std::map<std::string, ControlInfo> ctrls;
-    if (listControls(device, ctrls)) {
-        auto it = ctrls.find(name);
-        if (it != ctrls.end()) id = it->second.id;
-    }
-    if (id < 0) return -1;
-
-    const int fd = ::open(device.c_str(), O_RDWR);
+    const int fd = openDevice(device, true);
     if (fd < 0) return -1;
-    struct v4l2_control ctl = {};
+    uint32_t type = 0;
+    const int id = findControlId(fd, name, &type);
+    if (id < 0) {
+        ::close(fd);
+        return -1;
+    }
+
+    v4l2_control ctl {};
     ctl.id = static_cast<__u32>(id);
     ctl.value = value;
-    const int irc = ::ioctl(fd, VIDIOC_S_CTRL, &ctl);
-    const int saved_errno = errno;
+    int rc = ::ioctl(fd, VIDIOC_S_CTRL, &ctl);
+    int err = errno;
+
+    // Menu/bitmask/64-bit controls reject the legacy ioctl; the extended
+    // variant is the modern path for those.
+    if (rc != 0 && (err == EINVAL || err == ENOTTY)) {
+        v4l2_ext_control ec {};
+        ec.id = static_cast<__u32>(id);
+        ec.value = value;
+        v4l2_ext_controls ecs {};
+        ecs.ctrl_class = V4L2_CTRL_ID2CLASS(id);
+        ecs.count = 1;
+        ecs.controls = &ec;
+        rc = ::ioctl(fd, VIDIOC_S_EXT_CTRLS, &ecs);
+        err = errno;
+    }
     ::close(fd);
-    if (irc == 0) return 0;
-    if (saved_errno == EBUSY) return 1;
-    if (saved_errno == EACCES || saved_errno == EPERM) return 2;
+    if (rc == 0) return 0;
+    if (err == EBUSY) return 1;
+    if (err == EACCES || err == EPERM) return 2;
     return -1;
 }
 

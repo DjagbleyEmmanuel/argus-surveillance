@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QString>
 
@@ -66,6 +67,10 @@ Settings SettingsStore::load() {
         s.mic_volume = root.value("mic_volume").toInt(s.mic_volume);
         s.mic_volume_set = true;
     }
+
+    s.phone_http_port = root.value("phone_http_port").toInt(s.phone_http_port);
+    s.phone_https_port = root.value("phone_https_port").toInt(s.phone_https_port);
+    s.media_dir = root.value("media_dir").toString().toStdString();
 
     QJsonObject clahe = root.value("clahe").toObject();
     s.clahe_clip = clahe.value("clip").toDouble(s.clahe_clip);
@@ -146,6 +151,9 @@ void SettingsStore::save(const Settings& s_in) {
     root.insert("lighting", lighting);
 
     root.insert("mic_volume", s.mic_volume);
+    root.insert("phone_http_port", s.phone_http_port);
+    root.insert("phone_https_port", s.phone_https_port);
+    root.insert("media_dir", QString::fromStdString(s.media_dir));
 
     QJsonObject clahe;
     clahe.insert("clip", s.clahe_clip);
@@ -178,20 +186,21 @@ void SettingsStore::save(const Settings& s_in) {
     dir = dir.mid(0, dir.lastIndexOf('/'));
     QDir().mkpath(dir);
 
-    // Write-then-rename: a crash (or a full disk) mid-write used to leave a
-    // truncated settings.json, which silently wiped the whole configuration.
+    // QSaveFile writes to a temporary and renames on commit: a crash or a full
+    // disk can no longer leave a truncated settings.json in place, and failures
+    // are reported instead of silently destroying the configuration. The old
+    // hand-rolled version ignored write errors and removed the good file
+    // before a second rename that could also fail.
     const QString path = QString::fromStdString(configPath());
-    const QString tmp = path + QStringLiteral(".tmp");
-    {
-        QFile f(tmp);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return;
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        f.flush();
-        f.close();
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        qWarning("settings: cannot open %s for writing", qPrintable(path));
+        return;
     }
-    if (!QFile::rename(tmp, path))
-        QFile::remove(path), QFile::rename(tmp, path);
+    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!f.commit())
+        qWarning("settings: failed to commit %s (%s)", qPrintable(path),
+                 qPrintable(f.errorString()));
 }
 
 }  // namespace core

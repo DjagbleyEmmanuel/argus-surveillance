@@ -7,17 +7,17 @@
 #include <QTabWidget>
 #include <QWidget>
 
-#include <string>
-
 namespace ui {
 
 // Media & Snapshot gallery. Mirrors ui/recordings_dialog.py.
 class RecordingsDialog : public QDialog {
     Q_OBJECT
 public:
-    explicit RecordingsDialog(QString output_dir = "recordings",
-                              QString snapshot_dir = "snapshots",
-                              QWidget* parent = nullptr);
+    // media_root holds recordings/ and snapshots/ subfolders.
+    explicit RecordingsDialog(QString media_root, QWidget* parent = nullptr);
+
+    // Current root after the user may have changed it.
+    QString mediaRoot() const { return media_root_; }
 
 private slots:
     void refreshClips();
@@ -32,6 +32,7 @@ private:
     void openFolder();
     void chooseStorageDirectory();
 
+    QString media_root_;
     QString output_dir_;
     QString snapshot_dir_;
 
