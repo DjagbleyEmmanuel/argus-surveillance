@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QString>
 
+class QLabel;
 class QNetworkAccessManager;
 class QVBoxLayout;
 
@@ -25,6 +26,7 @@ private:
     QString src_;
     QNetworkAccessManager* net_ = nullptr;
     QVBoxLayout* root_ = nullptr;
+    QLabel* status_ = nullptr;
 };
 
 }  // namespace ui
