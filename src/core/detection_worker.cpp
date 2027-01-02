@@ -84,6 +84,8 @@ void DetectionWorker::stop() {
 void DetectionWorker::mainLoop() {
     int health_skip = 25;
     int frame_count = 0;
+    double last_process_t = 0.0;
+    const double min_frame_gap = 1.0 / kMaxProcessFps;
     fps_time_ = std::chrono::duration<double>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -99,11 +101,17 @@ void DetectionWorker::mainLoop() {
             continue;
         }
         auto t0 = std::chrono::steady_clock::now();
+        double now = std::chrono::duration<double>(t0.time_since_epoch()).count();
+        // Cap per-camera processing (detection + GUI frame handoff). A 30-60 FPS
+        // feed multiplied by 3 cameras used to drive 180+ Qt repaints/second.
+        if (last_process_t > 0.0 && now - last_process_t < min_frame_gap) {
+            std::this_thread::sleep_for(4ms);
+            continue;
+        }
+        last_process_t = now;
 
         frame_count++;
         frame_count_++;
-        double now = std::chrono::duration<double>(
-                         std::chrono::steady_clock::now().time_since_epoch()).count();
 
         if (now - fps_time_ >= 1.0) {
             current_fps_ = frame_count_ / (now - fps_time_);

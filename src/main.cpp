@@ -133,13 +133,15 @@ int main(int argc, char* argv[]) {
     // window" must not be what ends the session.
     app.setQuitOnLastWindowClosed(false);
 
-    // Cap OpenCV's internal thread pool so N camera feeds don't oversubscribe.
-    // With 4 cores and 3+ feeds each worker already owns 4 threads, so keep
-    // the shared pool small and leave the rest to the per-camera pipelines.
+    // Cap OpenCV's internal thread pool and FFmpeg's per-stream decoder threads.
+    // With 4 cores and 3+ feeds, the default 4 decoder threads per RTSP stream
+    // plus per-camera detection threads oversubscribed the CPU badly at launch
+    // (3 feeds = 12 HEVC threads + 12 detection threads + shared TBB pool).
     const unsigned cores = std::thread::hardware_concurrency();
-    const int n = static_cast<int>(std::max(1u, std::min(4u, cores / 2)));
+    const int n = static_cast<int>(std::max(1u, std::min(2u, cores / 4)));
     cv::setNumThreads(n);
-    qInfo("OpenCV thread pool limited to %d threads.", n);
+    qputenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;1");
+    qInfo("OpenCV thread pool limited to %d threads; FFmpeg decoder threads=1.", n);
 
     QFont font("Segoe UI", 10);
     font.setStyleStrategy(QFont::PreferAntialias);

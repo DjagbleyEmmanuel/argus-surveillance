@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(argus VERSION 1.7.0 LANGUAGES CXX)
+project(argus VERSION 1.7.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,6 +35,7 @@ qt_add_executable(argus
   src/ui/camera_widget.cpp
   src/ui/gamepad.cpp
   src/ui/ptz_pad.cpp
+  src/ui/device_controls_dialog.cpp
   src/ui/add_camera_dialog.cpp
   src/ui/detached_camera_window.cpp
   src/ui/theme.cpp

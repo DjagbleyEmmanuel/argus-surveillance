@@ -34,6 +34,7 @@
 #include "core/detector.h"
 #include "ui/gamepad.h"
 #include "ui/ptz_pad.h"
+#include "ui/device_controls_dialog.h"
 
 namespace ui {
 
@@ -133,7 +134,21 @@ public:
             return;
         }
         invalidateCache();
-        update();
+        // Throttle GUI repaints to ~15 FPS per tile so 3 feeds don't push
+        // 180+ full-widget paints/second through Qt on the main thread.
+        const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
+        const qint64 gap = 66 - (now_ms - last_paint_ms_);
+        if (gap <= 0) {
+            last_paint_ms_ = now_ms;
+            update();
+        } else if (!paint_pending_) {
+            paint_pending_ = true;
+            QTimer::singleShot(static_cast<int>(gap), this, [this] {
+                paint_pending_ = false;
+                last_paint_ms_ = QDateTime::currentMSecsSinceEpoch();
+                update();
+            });
+        }
     }
 
     bool hasFrame() const { return have_frame_; }
@@ -744,6 +759,8 @@ private:
     bool dragging_ = false;
 
     bool show_snap_overlay_ = false;
+    qint64 last_paint_ms_ = 0;
+    bool paint_pending_ = false;
     QTimer* snap_timer_ = nullptr;
     QTimer* anim_timer_ = nullptr;
     QTimer* pulse_timer_ = nullptr;
@@ -777,6 +794,7 @@ public:
     QPushButton* remove_btn = nullptr;
     QPushButton* edf_btn = nullptr;
     QPushButton* ptz_btn = nullptr;
+    QPushButton* miot_btn = nullptr;
     // Priority order (highest first) per row, plus the rows themselves, so each
     // strip can drop its tail when the card is too narrow to fit it.
     QList<QPushButton*> tool_order;
@@ -1016,6 +1034,9 @@ void CameraWidget::buildHeader() {
     to_header(header_->popout_btn);
     add_tool(header_->settings_btn, "⚙", "Resolution/FPS Settings", "#94a3b8", "#cbd5e1");
     to_header(header_->settings_btn);
+    add_tool(header_->miot_btn, "🎛", "Xiaomi device controls (lights, siren, night vision, AI, cruise…)",
+             "#38bdf8", "#7dd3fc");
+    to_header(header_->miot_btn);
     add_tool(header_->remove_btn, "✕", "Remove camera module", "#f43f5e", "#fda4af");
     to_header(header_->remove_btn);
 
@@ -1052,7 +1073,8 @@ void CameraWidget::buildHeader() {
     // settings / snapshot, which head the header list and never get dropped.
     header_->tool_order = {
         header_->remove_btn, header_->settings_btn, header_->snap_btn,
-        header_->freeze_btn, header_->rec_btn,    header_->pause_btn,
+        header_->miot_btn,   header_->freeze_btn, header_->rec_btn,
+        header_->pause_btn,
         header_->stop_btn,    header_->spotlight_btn, header_->popout_btn,
     };
     header_->toggle_order = {
@@ -1232,6 +1254,13 @@ void CameraWidget::buildHeader() {
     connect(header_->popout_btn, &QPushButton::clicked, this, [this] { emit popoutRequested(); });
     connect(header_->spotlight_btn, &QPushButton::clicked, this, [this] { emit spotlightRequested(); });
     connect(header_->settings_btn, &QPushButton::clicked, this, &CameraWidget::toggleSettingsPanel);
+    connect(header_->miot_btn, &QPushButton::clicked, this, [this] {
+        QString base, src;
+        if (!parseGo2rtcUrl(camera_->sourceUrl(), &base, &src)) return;
+        auto* dlg = new ui::DeviceControlsDialog(base, src, this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+    });
     connect(header_->remove_btn, &QPushButton::clicked, this, [this] { emit removeRequested(); });
 
     // First responsive pass: drop whatever does not fit at the current width.
@@ -1401,8 +1430,11 @@ void CameraWidget::updateHeaderLayout() {
         if (b == header_->mic_btn) return audio_available_;
         if (b == header_->remote_audio_btn)
             return camera_->sourceType() != core::CameraType::USB;
-        if (b == header_->ptz_btn)
-            return camera_->sourceType() == core::CameraType::RTSP;
+        if (b == header_->ptz_btn || b == header_->miot_btn) {
+            QString base, src;
+            return camera_->sourceType() == core::CameraType::RTSP &&
+                   parseGo2rtcUrl(camera_->sourceUrl(), &base, &src);
+        }
         return true;
     };
 

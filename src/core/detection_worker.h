@@ -156,9 +156,13 @@ private:
     std::vector<DetectedObject> human_boxes_, object_boxes_, face_boxes_;
 
     int hog_skip_ = 0, yolo_skip_ = 0, face_skip_ = 0;
-    static constexpr int kHogInterval = 15;
-    static constexpr int kYoloInterval = 20;
-    static constexpr int kFaceInterval = 8;
+    // With 3+ simultaneous feeds on a 4-core box, every detector per camera
+    // multiplies CPU and temperature. Run them at ~0.5-1 Hz per camera instead
+    // of on nearly every frame; the scene-change gate still wakes them on motion.
+    static constexpr int kHogInterval = 30;
+    static constexpr int kYoloInterval = 30;
+    static constexpr int kFaceInterval = 20;
+    static constexpr double kMaxProcessFps = 12.0;
     // after a detection finds faces, skip this many submissions before retesting
     // (faces move slowly; throttling the expensive cascade avoids CPU-stall spikes)
     static constexpr int kFaceRetestGap = 2;
@@ -170,7 +174,7 @@ private:
     // Scene-change gate: a cheap consecutive-frame diff decides whether the
     // expensive detectors (HOG/YOLO/face) even run. A static scene skips them.
     static constexpr double kGateDiffMean = 3.0;
-    static constexpr int kGateCooldownFrames = 8;
+    static constexpr int kGateCooldownFrames = 5;
     static constexpr int kGateRefWidth = 160;
 };
 
